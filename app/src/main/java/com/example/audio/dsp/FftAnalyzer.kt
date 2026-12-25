@@ -1,0 +1,162 @@
+package com.example.audio.dsp
+
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * Real-time 1024-point Hann-windowed Radix-2 FFT analyzer computed directly from live PCM samples.
+ * Never produces fake/simulated bars — decays cleanly to floor when audio stops.
+ */
+class FftAnalyzer(
+    private val fftSize: Int = 1024,
+    val bandCount: Int = 40
+) {
+    private val window = FloatArray(fftSize) { i ->
+        (0.5 * (1.0 - cos(2.0 * PI * i / (fftSize - 1)))).toFloat()
+    }
+    private val real = FloatArray(fftSize)
+    private val imag = FloatArray(fftSize)
+    private val sampleRing = FloatArray(fftSize)
+    private var ringPos = 0
+
+    private val lock = Any()
+    private val latestMagnitudes = FloatArray(bandCount)
+    private val latestWaveform = FloatArray(128)
+    private val tempWave = FloatArray(128)
+
+    fun pushStereo(stereoBuffer: FloatArray, frameCount: Int) {
+        if (frameCount <= 0) return
+        synchronized(lock) {
+            for (i in 0 until frameCount) {
+                val mono = 0.5f * (stereoBuffer[i * 2] + stereoBuffer[i * 2 + 1])
+                sampleRing[ringPos] = mono
+                ringPos = (ringPos + 1) % fftSize
+            }
+
+            // Build a stabilized, anti-aliased 128-point oscilloscope window from sampleRing.
+            // Use a rising zero-crossing trigger in the first 256 samples for rock-steady phase lock.
+            val viewSpan = 512.coerceAtMost(fftSize - 1)
+            val triggerSearchMax = (fftSize - viewSpan - 1).coerceIn(1, 256)
+            var triggerOffset = 0
+            for (s in 1 until triggerSearchMax) {
+                val prev = sampleRing[(ringPos + s - 1) % fftSize]
+                val curr = sampleRing[(ringPos + s) % fftSize]
+                if (prev <= 0f && curr > 0f) {
+                    triggerOffset = s
+                    break
+                }
+            }
+
+            // Box-average each 4-sample window into 128 points to eliminate aliasing spikes
+            val samplesPerPoint = (viewSpan / 128).coerceAtLeast(1)
+            for (p in 0 until 128) {
+                var sum = 0f
+                val baseIdx = triggerOffset + p * samplesPerPoint
+                for (k in 0 until samplesPerPoint) {
+                    sum += sampleRing[(ringPos + baseIdx + k) % fftSize]
+                }
+                tempWave[p] = (sum / samplesPerPoint).coerceIn(-1f, 1f)
+            }
+
+            // Apply gentle 3-tap spatial smoothing + temporal damping for organic analog motion
+            for (p in 0 until 128) {
+                val left = tempWave[(p - 1).coerceAtLeast(0)]
+                val mid = tempWave[p]
+                val right = tempWave[(p + 1).coerceAtMost(127)]
+                val smoothed = left * 0.20f + mid * 0.60f + right * 0.20f
+                latestWaveform[p] = latestWaveform[p] * 0.42f + smoothed * 0.58f
+            }
+
+            // Run FFT
+            for (i in 0 until fftSize) {
+                val src = (ringPos + i) % fftSize
+                real[i] = sampleRing[src] * window[i]
+                imag[i] = 0f
+            }
+            computeFft(real, imag)
+
+            val half = fftSize / 2
+            for (b in 0 until bandCount) {
+                val loNorm = (b.toDouble() / bandCount).pow(2.2)
+                val hiNorm = ((b + 1).toDouble() / bandCount).pow(2.2)
+                val loBin = (1 + loNorm * (half - 2)).toInt().coerceIn(1, half - 1)
+                val hiBin = (1 + hiNorm * (half - 2)).toInt().coerceIn(loBin + 1, half)
+                var maxMag = 0f
+                for (k in loBin until hiBin) {
+                    val m = sqrt(real[k] * real[k] + imag[k] * imag[k]) / (fftSize * 0.25f)
+                    if (m > maxMag) maxMag = m
+                }
+                val db = if (maxMag <= 1e-5f) -72f else (20f * log10(maxMag)).coerceIn(-72f, 0f)
+                val norm = ((db + 72f) / 72f).coerceIn(0f, 1f)
+                // Smooth attack/decay
+                val prev = latestMagnitudes[b]
+                latestMagnitudes[b] = if (norm > prev) norm else prev * 0.80f + norm * 0.20f
+            }
+        }
+    }
+
+    fun decay() {
+        synchronized(lock) {
+            for (b in 0 until bandCount) {
+                latestMagnitudes[b] *= 0.84f
+                if (latestMagnitudes[b] < 0.01f) latestMagnitudes[b] = 0f
+            }
+            for (i in latestWaveform.indices) {
+                latestWaveform[i] *= 0.84f
+                if (kotlin.math.abs(latestWaveform[i]) < 0.002f) latestWaveform[i] = 0f
+            }
+        }
+    }
+
+    fun snapshotSpectrum(): FloatArray = synchronized(lock) { latestMagnitudes.copyOf() }
+    fun snapshotWaveform(): FloatArray = synchronized(lock) { latestWaveform.copyOf() }
+
+    private fun computeFft(re: FloatArray, im: FloatArray) {
+        val n = re.size
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while (j and bit != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (i < j) {
+                val tr = re[i]; re[i] = re[j]; re[j] = tr
+                val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+        }
+        var len = 2
+        while (len <= n) {
+            val ang = -2.0 * PI / len
+            val wLenRe = cos(ang).toFloat()
+            val wLenIm = sin(ang).toFloat()
+            var i = 0
+            while (i < n) {
+                var wRe = 1f
+                var wIm = 0f
+                val half = len / 2
+                for (k in 0 until half) {
+                    val uRe = re[i + k]
+                    val uIm = im[i + k]
+                    val vRe = re[i + k + half] * wRe - im[i + k + half] * wIm
+                    val vIm = re[i + k + half] * wIm + im[i + k + half] * wRe
+                    re[i + k] = uRe + vRe
+                    im[i + k] = uIm + vIm
+                    re[i + k + half] = uRe - vRe
+                    im[i + k + half] = uIm - vIm
+                    val nextRe = wRe * wLenRe - wIm * wLenIm
+                    wIm = wRe * wLenIm + wIm * wLenRe
+                    wRe = nextRe
+                }
+                i += len
+            }
+            len = len shl 1
+        }
+    }
+}

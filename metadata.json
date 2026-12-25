@@ -1,0 +1,6 @@
+{
+  "name": "Antu Music",
+  "description": "Modern high-fidelity music player with Material You design, multi-engine lossless playback, real-time DSP, DSD-to-PCM decoding, and USB DAC diagnostics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

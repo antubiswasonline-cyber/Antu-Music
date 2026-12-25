@@ -1,0 +1,1074 @@
+package com.example.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.Repeat
+import androidx.compose.material.icons.rounded.RepeatOne
+import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.core.model.OutputDeviceInfo
+import com.example.core.model.PlaybackState
+import com.example.core.model.RepeatMode
+import com.example.ui.components.AlbumArtImage
+import com.example.ui.components.AntuMusicWordmark
+import com.example.ui.components.BitPerfectBadge
+import com.example.ui.components.DbMeterBar
+import com.example.ui.components.FormatBadge
+import com.example.ui.components.InteractiveWaveformSeekbar
+import com.example.ui.components.LiveRadialVisualizerCanvas
+import com.example.ui.components.LiveSpectrumCanvas
+import com.example.ui.components.LiveWaveformCanvas
+import com.example.ui.components.formatDuration
+import com.example.ui.components.formatSampleRate
+import com.example.ui.theme.SignalCyan
+import com.example.ui.theme.SignalEmerald
+import kotlinx.coroutines.delay
+import kotlin.math.abs
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun NowPlayingScreen(
+    state: PlaybackState,
+    spectrum: FloatArray,
+    waveform: FloatArray,
+    visualizerStyle: Int,
+    bitPerfectMode: Boolean,
+    outputDevices: List<OutputDeviceInfo>,
+    preferredOutputDeviceId: Int,
+    onClose: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onNext: () -> Unit,
+    onPrevious: () -> Unit,
+    onSeek: (Long) -> Unit,
+    onToggleShuffle: () -> Unit,
+    onCycleRepeat: () -> Unit,
+    onVolumeChange: (Float) -> Unit,
+    onToggleFavorite: () -> Unit,
+    onOpenAudioInfo: () -> Unit,
+    onOpenDsp: () -> Unit,
+    onVisualizerStyleChange: (Int) -> Unit,
+    onSelectOutputDevice: (Int) -> Unit,
+    onPlayQueueIndex: (Int) -> Unit,
+    onRemoveFromQueue: (Int) -> Unit,
+    onSetSleepTimer: (Int?) -> Unit,
+    gestureControlsEnabled: Boolean = true
+) {
+    BackHandler(onBack = onClose)
+
+    val track = state.currentTrack ?: return
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val skipThresholdPx = remember(density) { with(density) { 86.dp.toPx() } }
+    val dismissThresholdPx = remember(density) { with(density) { 105.dp.toPx() } }
+
+    var showQueueSheet by remember { mutableStateOf(false) }
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+
+    var stageDragX by remember { mutableFloatStateOf(0f) }
+    var dismissDragY by remember { mutableFloatStateOf(0f) }
+    var isStageDragging by remember { mutableStateOf(false) }
+    var tapFeedbackToken by remember { mutableIntStateOf(0) }
+    var tapFeedbackIsPlaying by remember { mutableStateOf(false) }
+    var showTapFeedback by remember { mutableStateOf(false) }
+
+    LaunchedEffect(tapFeedbackToken) {
+        if (tapFeedbackToken > 0) {
+            showTapFeedback = true
+            delay(560L)
+            showTapFeedback = false
+        }
+    }
+
+    val animStageX by animateFloatAsState(
+        targetValue = if (isStageDragging) stageDragX else 0f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f),
+        label = "np_stage_drag_x"
+    )
+    val animDismissY by animateFloatAsState(
+        targetValue = if (isStageDragging) dismissDragY else 0f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+        label = "np_dismiss_drag_y"
+    )
+
+    val progressFraction = if (isDragging) dragFraction else if (state.durationMs > 0) {
+        (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
+    // Calm morphing Play/Pause corner radius
+    val playCorner by animateDpAsState(
+        targetValue = if (state.isPlaying) 24.dp else 40.dp,
+        animationSpec = spring(stiffness = 380f),
+        label = "np_play_morph"
+    )
+
+    val ambientGlow = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+    val bgBase = MaterialTheme.colorScheme.background
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                translationY = animDismissY
+                val shrink = (animDismissY / (dismissThresholdPx * 9f)).coerceIn(0f, 0.06f)
+                scaleX = 1f - shrink
+                scaleY = 1f - shrink
+            }
+            .background(bgBase)
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(ambientGlow, Color.Transparent, Color.Transparent)
+                )
+            )
+            // Block any unhandled taps, drags, or scrolls on empty areas from leaking through
+            // to the underlying Home/Library/Settings screen while keeping child controls working.
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Main)
+                        event.changes.forEach { change ->
+                            if (!change.isConsumed) change.consume()
+                        }
+                    }
+                }
+            }
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(horizontal = 22.dp, vertical = 8.dp)
+    ) {
+        val isCompact = maxHeight < 710.dp
+        val isVeryCompact = maxHeight < 620.dp
+        val gapLg = if (isVeryCompact) 6.dp else if (isCompact) 10.dp else 14.dp
+        val gapSm = if (isVeryCompact) 2.dp else if (isCompact) 5.dp else 8.dp
+        val playDiameter = if (isVeryCompact) 60.dp else if (isCompact) 68.dp else 76.dp
+        val skipIconSize = if (isCompact) 30.dp else 34.dp
+        val maxStageWidth = maxWidth
+
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            // Minimalist Drag Indicator + Top Bar (swipe down to dismiss)
+            Box(
+                modifier = Modifier
+                    .width(36.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.28f))
+            )
+            Spacer(Modifier.height(if (isCompact) 4.dp else 8.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (gestureControlsEnabled) {
+                            Modifier.pointerInput(dismissThresholdPx, onClose) {
+                                var totalY = 0f
+                                detectDragGestures(
+                                    onDragStart = {
+                                        totalY = 0f
+                                        isStageDragging = true
+                                    },
+                                    onDragCancel = {
+                                        isStageDragging = false
+                                        dismissDragY = 0f
+                                    },
+                                    onDragEnd = {
+                                        if (totalY >= dismissThresholdPx * 0.72f) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onClose()
+                                        }
+                                        isStageDragging = false
+                                        dismissDragY = 0f
+                                    },
+                                    onDrag = { change, dragAmount ->
+                                        totalY += dragAmount.y
+                                        if (totalY > 0f) {
+                                            change.consume()
+                                            dismissDragY = totalY.coerceAtLeast(0f)
+                                        }
+                                    }
+                                )
+                            }
+                        } else {
+                            Modifier
+                        }
+                    ),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onClose, modifier = Modifier.testTag("np_close_btn")) {
+                    Icon(
+                        Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = "Close Now Playing",
+                        tint = MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.size(if (isCompact) 26.dp else 30.dp)
+                    )
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    AntuMusicWordmark(
+                        style = (if (isCompact) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium)
+                            .copy(fontWeight = FontWeight.ExtraBold),
+                        contentAlignment = Alignment.Center
+                    )
+                    Text(
+                        text = "${state.telemetry.activeEngine.shortName} · ${state.telemetry.activeDecoder.shortName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+                IconButton(onClick = onOpenAudioInfo, modifier = Modifier.testTag("np_info_btn")) {
+                    Icon(
+                        Icons.Rounded.Info,
+                        contentDescription = "Audio signal info",
+                        tint = MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(gapSm))
+
+            // Immersive Full-Viewport Artwork / Visualizer Stage with Gestures
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .then(
+                        if (gestureControlsEnabled) {
+                            Modifier
+                                .pointerInput(state.isPlaying, onTogglePlayPause, onOpenAudioInfo) {
+                                    detectTapGestures(
+                                        onDoubleTap = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            tapFeedbackIsPlaying = !state.isPlaying
+                                            tapFeedbackToken++
+                                            onTogglePlayPause()
+                                        },
+                                        onLongPress = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onOpenAudioInfo()
+                                        }
+                                    )
+                                }
+                                .pointerInput(skipThresholdPx, dismissThresholdPx, onNext, onPrevious, onClose) {
+                                    var totalX = 0f
+                                    var totalY = 0f
+                                    var lockedHorizontal: Boolean? = null
+                                    detectDragGestures(
+                                        onDragStart = {
+                                            totalX = 0f
+                                            totalY = 0f
+                                            lockedHorizontal = null
+                                            isStageDragging = true
+                                        },
+                                        onDragCancel = {
+                                            isStageDragging = false
+                                            stageDragX = 0f
+                                            dismissDragY = 0f
+                                        },
+                                        onDragEnd = {
+                                            if (lockedHorizontal == true) {
+                                                when {
+                                                    totalX <= -skipThresholdPx -> {
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        onNext()
+                                                    }
+                                                    totalX >= skipThresholdPx -> {
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        onPrevious()
+                                                    }
+                                                }
+                                            } else if (lockedHorizontal == false && totalY >= dismissThresholdPx) {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onClose()
+                                            }
+                                            isStageDragging = false
+                                            stageDragX = 0f
+                                            dismissDragY = 0f
+                                        },
+                                        onDrag = { change, dragAmount ->
+                                            totalX += dragAmount.x
+                                            totalY += dragAmount.y
+                                            if (lockedHorizontal == null && (abs(totalX) > 14f || abs(totalY) > 14f)) {
+                                                lockedHorizontal = abs(totalX) >= abs(totalY)
+                                            }
+                                            if (lockedHorizontal == true) {
+                                                change.consume()
+                                                stageDragX = totalX.coerceIn(-skipThresholdPx * 1.55f, skipThresholdPx * 1.55f)
+                                            } else if (lockedHorizontal == false && totalY > 0f) {
+                                                change.consume()
+                                                dismissDragY = totalY.coerceAtLeast(0f)
+                                            }
+                                        }
+                                    )
+                                }
+                        } else {
+                            Modifier
+                        }
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                val stageSide = minOf(maxWidth, maxHeight, maxStageWidth).coerceAtLeast(120.dp)
+
+                AnimatedContent(
+                    targetState = visualizerStyle,
+                    transitionSpec = { fadeIn() togetherWith fadeOut() },
+                    label = "np_visualizer_stage",
+                    modifier = Modifier.graphicsLayer {
+                        translationX = animStageX * 0.55f
+                        rotationZ = (animStageX / skipThresholdPx).coerceIn(-1.2f, 1.2f) * 3.0f
+                    }
+                ) { mode ->
+                    when (mode) {
+                        0 -> {
+                            Surface(
+                                shape = RoundedCornerShape(if (isCompact) 26.dp else 32.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                shadowElevation = 18.dp
+                            ) {
+                                AlbumArtImage(
+                                    artworkPath = track.artworkPath,
+                                    contentDescription = track.title,
+                                    size = stageSide,
+                                    cornerRadius = if (isCompact) 26.dp else 32.dp
+                                )
+                            }
+                        }
+                        1 -> {
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .fillMaxHeight()
+                                    .widthIn(max = 560.dp),
+                                shape = RoundedCornerShape(26.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                            ) {
+                                Column(modifier = Modifier.padding(if (isCompact) 14.dp else 18.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "FFT SPECTRUM",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            formatSampleRate(state.telemetry.sourceSampleRateHz),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                    LiveSpectrumCanvas(magnitudes = spectrum, modifier = Modifier.fillMaxSize())
+                                }
+                            }
+                        }
+                        2 -> {
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .fillMaxHeight()
+                                    .widthIn(max = 560.dp),
+                                shape = RoundedCornerShape(26.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                            ) {
+                                Column(modifier = Modifier.padding(if (isCompact) 14.dp else 18.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "PCM OSCILLOSCOPE",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            "${state.telemetry.bufferFrames}f · ${state.telemetry.latencyEstimateMs} ms",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                    LiveWaveformCanvas(samples = waveform, modifier = Modifier.fillMaxSize())
+                                }
+                            }
+                        }
+                        else -> {
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .fillMaxHeight()
+                                    .widthIn(max = 560.dp),
+                                shape = RoundedCornerShape(26.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                            ) {
+                                Column(modifier = Modifier.padding(if (isCompact) 14.dp else 18.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "RADIAL 360° STUDIO",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            formatSampleRate(state.telemetry.sourceSampleRateHz),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Spacer(Modifier.height(6.dp))
+                                    LiveRadialVisualizerCanvas(
+                                        spectrum = spectrum,
+                                        waveform = waveform,
+                                        isPlaying = state.isPlaying,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Floating skip gesture hint pill while dragging horizontally
+                if (gestureControlsEnabled && abs(animStageX) > skipThresholdPx * 0.35f) {
+                    val isSkipNext = animStageX < 0f
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.92f),
+                        shadowElevation = 8.dp,
+                        modifier = Modifier.align(if (isSkipNext) Alignment.CenterEnd else Alignment.CenterStart)
+                    ) {
+                        Icon(
+                            imageVector = if (isSkipNext) Icons.Rounded.SkipNext else Icons.Rounded.SkipPrevious,
+                            contentDescription = if (isSkipNext) "Next track" else "Previous track",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier
+                                .padding(12.dp)
+                                .size(28.dp)
+                        )
+                    }
+                }
+
+                // Double-tap Play/Pause visual feedback pulse
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showTapFeedback,
+                    enter = fadeIn() + scaleIn(initialScale = 0.65f),
+                    exit = fadeOut() + scaleOut(targetScale = 1.15f)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.90f),
+                        shadowElevation = 8.dp
+                    ) {
+                        Icon(
+                            imageVector = if (tapFeedbackIsPlaying) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                            contentDescription = if (tapFeedbackIsPlaying) "Play" else "Pause",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier
+                                .padding(18.dp)
+                                .size(38.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(gapLg))
+
+            // Minimal Editorial Segmented Switcher (Art | FFT | Wave | Radial) with swipe cycling
+            Surface(
+                modifier = Modifier.then(
+                    if (gestureControlsEnabled) {
+                        Modifier.pointerInput(visualizerStyle, skipThresholdPx) {
+                            var totalX = 0f
+                            detectHorizontalDragGestures(
+                                onDragStart = { totalX = 0f },
+                                onDragCancel = { totalX = 0f },
+                                onDragEnd = {
+                                    val threshold = skipThresholdPx * 0.5f
+                                    when {
+                                        totalX <= -threshold && visualizerStyle < 3 -> {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onVisualizerStyleChange(visualizerStyle + 1)
+                                        }
+                                        totalX >= threshold && visualizerStyle > 0 -> {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onVisualizerStyleChange(visualizerStyle - 1)
+                                        }
+                                    }
+                                    totalX = 0f
+                                },
+                                onHorizontalDrag = { change, dragAmount ->
+                                    totalX += dragAmount
+                                    if (abs(totalX) > 10f) change.consume()
+                                }
+                            )
+                        }
+                    } else {
+                        Modifier
+                    }
+                ),
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    listOf(0 to "Art", 1 to "FFT", 2 to "Wave", 3 to "Radial").forEach { (idx, label) ->
+                        val selected = visualizerStyle == idx
+                        Box(
+                            modifier = Modifier
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(if (selected) MaterialTheme.colorScheme.onBackground else Color.Transparent)
+                                .clickable { onVisualizerStyleChange(idx) }
+                                .padding(horizontal = 14.dp)
+                                .testTag("np_viz_mode_$idx"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                ),
+                                color = if (selected) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(gapLg))
+
+            // Clean Editorial Track Title + Artist + Favorite
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = track.title,
+                        style = (if (isCompact) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineMedium)
+                            .copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${track.artist} · ${track.album}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (!track.isTestSignal) {
+                    IconButton(onClick = onToggleFavorite, modifier = Modifier.testTag("np_favorite_btn")) {
+                        Icon(
+                            imageVector = if (track.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                            contentDescription = "Favorite",
+                            tint = if (track.isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(gapSm))
+
+            // Slim Single-Strip Editorial Audio Telemetry (tap for full AudioInfoSheet)
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable(onClick = onOpenAudioInfo),
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = if (isCompact) 8.dp else 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FormatBadge(
+                            track.qualityBadge,
+                            accent = if (track.isDsd) SignalCyan else if (track.isLossless) SignalEmerald else MaterialTheme.colorScheme.onSurface
+                        )
+                        BitPerfectBadge(state.telemetry.bitPerfectReport.status)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        DbMeterBar("L", state.telemetry.peakLeftDb, state.telemetry.rmsLeftDb, modifier = Modifier.weight(1f))
+                        DbMeterBar("R", state.telemetry.peakRightDb, state.telemetry.rmsRightDb, modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(gapLg))
+
+            // Interactive Waveform Seekbar
+            InteractiveWaveformSeekbar(
+                progress = progressFraction,
+                trackId = track.id,
+                isPlaying = state.isPlaying,
+                isDragging = isDragging,
+                onSeekPreview = { frac ->
+                    isDragging = true
+                    dragFraction = frac
+                },
+                onSeekCommit = { frac ->
+                    isDragging = false
+                    onSeek((frac * state.durationMs).toLong())
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    formatDuration(if (isDragging) (dragFraction * state.durationMs).toLong() else state.positionMs),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    formatDuration(state.durationMs),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(Modifier.height(gapSm))
+
+            // Editorial Transport Controls Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onToggleShuffle, modifier = Modifier.testTag("np_shuffle_btn")) {
+                    Icon(
+                        Icons.Rounded.Shuffle,
+                        contentDescription = "Shuffle",
+                        tint = if (state.shuffleEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                    )
+                }
+                IconButton(onClick = onPrevious, modifier = Modifier.testTag("np_prev_btn")) {
+                    Icon(
+                        Icons.Rounded.SkipPrevious,
+                        contentDescription = "Previous",
+                        tint = MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.size(skipIconSize)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(playDiameter)
+                        .clip(RoundedCornerShape(playCorner))
+                        .background(MaterialTheme.colorScheme.primary)
+                        .clickable(onClick = onTogglePlayPause)
+                        .testTag("np_play_pause_btn"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (state.isPlaying) "Pause" else "Play",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(if (isCompact) 34.dp else 40.dp)
+                    )
+                }
+                IconButton(onClick = onNext, modifier = Modifier.testTag("np_next_btn")) {
+                    Icon(
+                        Icons.Rounded.SkipNext,
+                        contentDescription = "Next",
+                        tint = MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.size(skipIconSize)
+                    )
+                }
+                IconButton(onClick = onCycleRepeat, modifier = Modifier.testTag("np_repeat_btn")) {
+                    Icon(
+                        imageVector = if (state.repeatMode == RepeatMode.ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
+                        contentDescription = "Repeat mode",
+                        tint = if (state.repeatMode != RepeatMode.OFF) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                    )
+                }
+            }
+
+            // Quiet Minimal Volume Slider (48dp touch height)
+            if (!isVeryCompact) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Rounded.VolumeUp,
+                        contentDescription = "Software volume",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Slider(
+                        value = state.volume,
+                        onValueChange = onVolumeChange,
+                        enabled = !bitPerfectMode,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.onBackground,
+                            activeTrackColor = MaterialTheme.colorScheme.primary,
+                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .padding(horizontal = 8.dp)
+                    )
+                    Text(
+                        if (bitPerfectMode) "UNITY" else "${(state.volume * 100).toInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (bitPerfectMode) SignalEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // Single Minimal Queue Pill (tap or swipe up to open queue)
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(50))
+                    .then(
+                        if (gestureControlsEnabled) {
+                            Modifier.pointerInput(dismissThresholdPx) {
+                                var totalY = 0f
+                                detectVerticalDragGestures(
+                                    onDragStart = { totalY = 0f },
+                                    onDragCancel = { totalY = 0f },
+                                    onDragEnd = {
+                                        if (totalY <= -dismissThresholdPx * 0.36f) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            showQueueSheet = true
+                                        }
+                                        totalY = 0f
+                                    },
+                                    onVerticalDrag = { _, dragAmount ->
+                                        totalY += dragAmount
+                                    }
+                                )
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .clickable { showQueueSheet = true }
+                    .testTag("np_queue_btn"),
+                shape = RoundedCornerShape(50),
+                color = Color.Transparent,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.QueueMusic,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (state.queue.isNotEmpty() && state.currentIndex >= 0) {
+                            "Queue (${state.currentIndex + 1}/${state.queue.size})"
+                        } else {
+                            "Queue"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+
+    if (showQueueSheet) {
+        val queueListState = rememberLazyListState()
+        LaunchedEffect(showQueueSheet, state.currentIndex, state.queue.size) {
+            if (state.currentIndex in state.queue.indices) {
+                val targetIndex = (state.currentIndex - 1).coerceAtLeast(0)
+                queueListState.scrollToItem(targetIndex)
+            }
+        }
+        ModalBottomSheet(onDismissRequest = { showQueueSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Queue (${state.queue.size})",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    if (state.queue.isNotEmpty() && state.currentIndex in state.queue.indices) {
+                        FormatBadge(
+                            text = "${state.currentIndex + 1} / ${state.queue.size}",
+                            accent = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                LazyColumn(
+                    state = queueListState,
+                    modifier = Modifier.height(360.dp)
+                ) {
+                    itemsIndexed(state.queue) { idx, item ->
+                        val active = idx == state.currentIndex
+                        val removeThresholdPx = remember(density) { with(density) { 78.dp.toPx() } }
+                        var qDragX by remember(idx, item.id) { mutableFloatStateOf(0f) }
+                        var qDragging by remember(idx, item.id) { mutableStateOf(false) }
+                        val qOffsetX by animateFloatAsState(
+                            targetValue = if (qDragging) qDragX else 0f,
+                            animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+                            label = "queue_swipe_x"
+                        )
+                        val qFrac = (abs(qOffsetX) / removeThresholdPx).coerceIn(0f, 1f)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (gestureControlsEnabled && !active) {
+                                        Modifier.pointerInput(idx, item.id, removeThresholdPx) {
+                                            var totalX = 0f
+                                            var hapticFired = false
+                                            detectHorizontalDragGestures(
+                                                onDragStart = {
+                                                    totalX = 0f
+                                                    hapticFired = false
+                                                    qDragging = true
+                                                },
+                                                onDragCancel = {
+                                                    qDragging = false
+                                                    qDragX = 0f
+                                                },
+                                                onDragEnd = {
+                                                    if (abs(totalX) >= removeThresholdPx) {
+                                                        onRemoveFromQueue(idx)
+                                                    }
+                                                    qDragging = false
+                                                    qDragX = 0f
+                                                },
+                                                onHorizontalDrag = { change, dragAmount ->
+                                                    totalX = (totalX + dragAmount).coerceIn(-removeThresholdPx * 1.35f, removeThresholdPx * 1.35f)
+                                                    if (!hapticFired && abs(totalX) >= removeThresholdPx) {
+                                                        hapticFired = true
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    } else if (hapticFired && abs(totalX) < removeThresholdPx * 0.85f) {
+                                                        hapticFired = false
+                                                    }
+                                                    change.consume()
+                                                    qDragX = totalX
+                                                }
+                                            )
+                                        }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                        ) {
+                            if (!active && abs(qOffsetX) > 2f) {
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .background(MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f + 0.55f * qFrac))
+                                        .padding(horizontal = 20.dp),
+                                    contentAlignment = if (qOffsetX > 0f) Alignment.CenterStart else Alignment.CenterEnd
+                                ) {
+                                    Text(
+                                        text = "Remove",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .graphicsLayer { translationX = qOffsetX }
+                                    .background(
+                                        if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
+                                        else MaterialTheme.colorScheme.surfaceContainerLow
+                                    )
+                                    .clickable { onPlayQueueIndex(idx); showQueueSheet = false }
+                                    .padding(horizontal = 6.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${idx + 1}",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                                    ),
+                                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.width(30.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            item.title,
+                                            style = MaterialTheme.typography.titleSmall.copy(
+                                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                                            ),
+                                            color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (active) {
+                                            FormatBadge(
+                                                text = "NOW",
+                                                accent = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        "${item.artist} · ${item.formatShort}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (!active) {
+                                    IconButton(onClick = { onRemoveFromQueue(idx) }) {
+                                        Icon(
+                                            Icons.Rounded.Close,
+                                            contentDescription = "Remove from queue",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (idx < state.queue.lastIndex) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 36.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

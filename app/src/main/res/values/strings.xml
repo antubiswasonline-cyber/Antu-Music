@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Antu Music</string>
+    <string name="brand_tagline">Feel Every Detail.</string>
+    <string name="developer_name">Antu Biswas</string>
+    <string name="developer_email">antu.biswas.me@gmail.com</string>
+    <string name="notification_channel_name">Music Playback</string>
+    <string name="notification_channel_desc">Controls for active Antu Music playback</string>
+</resources>

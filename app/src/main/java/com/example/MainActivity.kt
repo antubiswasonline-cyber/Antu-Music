@@ -1,0 +1,595 @@
+package com.example
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Equalizer
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.LibraryMusic
+import androidx.compose.material.icons.outlined.Science
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.Equalizer
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.Science
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.components.MiniPlayer
+import com.example.ui.screens.AudioInfoSheet
+import com.example.ui.screens.AudioLabScreen
+import com.example.ui.screens.DspScreen
+import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.LibraryScreen
+import com.example.ui.screens.NowPlayingScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.state.AppTab
+import com.example.ui.state.MainViewModel
+import com.example.ui.theme.AntuAudioTheme
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: MainViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        handleIncomingAudioIntent(intent)
+
+        setContent {
+            val settings by viewModel.settings.collectAsStateWithLifecycle()
+            AntuAudioTheme(
+                themeMode = settings.themeMode,
+                dynamicColor = settings.dynamicColor,
+                accentPalette = settings.accentPalette
+            ) {
+                AntuAudioRoot(viewModel = viewModel)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingAudioIntent(intent)
+    }
+
+    private fun handleIncomingAudioIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_VIEW) {
+            intent.data?.let { uri ->
+                runCatching {
+                    viewModel.importFileUri(uri, playImmediately = true)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AntuAudioRoot(viewModel: MainViewModel) {
+    val context = LocalContext.current
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
+    val engineStatuses by viewModel.engineStatuses.collectAsStateWithLifecycle()
+    val testingEngineId by viewModel.testingEngineId.collectAsStateWithLifecycle()
+    val engineTestResults by viewModel.engineTestResults.collectAsStateWithLifecycle()
+    val spectrum by viewModel.spectrum.collectAsStateWithLifecycle()
+    val waveform by viewModel.waveform.collectAsStateWithLifecycle()
+    val outputDevices by viewModel.outputDevices.collectAsStateWithLifecycle()
+    val usbDevices by viewModel.usbDevices.collectAsStateWithLifecycle()
+    val allTracks by viewModel.allTracks.collectAsStateWithLifecycle()
+    val filteredTracks by viewModel.filteredTracks.collectAsStateWithLifecycle()
+    val favoriteTracks by viewModel.favoriteTracks.collectAsStateWithLifecycle()
+    val recentlyPlayed by viewModel.recentlyPlayed.collectAsStateWithLifecycle()
+    val playlists by viewModel.playlists.collectAsStateWithLifecycle()
+    val dspPresets by viewModel.dspPresets.collectAsStateWithLifecycle()
+    val diagnosticLogs by viewModel.diagnosticLogs.collectAsStateWithLifecycle()
+    val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
+    val showNowPlaying by viewModel.showNowPlaying.collectAsStateWithLifecycle()
+    val showAudioInfo by viewModel.showAudioInfo.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val sortOrder by viewModel.sortOrder.collectAsStateWithLifecycle()
+    val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
+    val bannerMessage by viewModel.bannerMessage.collectAsStateWithLifecycle()
+
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(bannerMessage) {
+        bannerMessage?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.dismissBanner()
+        }
+    }
+
+    // SAF Pickers (Zero storage permission required)
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        uri?.let { viewModel.importFolderUri(it) }
+    }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { viewModel.importFileUri(it, playImmediately = true) }
+    }
+
+    // Audio library permission (strictly audio-only, Play policy compliant)
+    val audioPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Manifest.permission.READ_MEDIA_AUDIO
+    } else {
+        Manifest.permission.READ_EXTERNAL_STORAGE
+    }
+    val audioPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) viewModel.scanDeviceMediaStore()
+        else folderPicker.launch(null)
+    }
+
+    // Optional notification permission for foreground media controls on API 33+,
+    // requested when playback begins; immediately refreshes notification on grant.
+    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted && playbackState.currentTrack != null) {
+            com.example.audio.service.AntuPlaybackService.ensureStartedOrRefreshed(
+                context,
+                startForeground = playbackState.isPlaying || playbackState.isPreparing
+            )
+        }
+    }
+    var notifPromptedThisSession by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(playbackState.isPlaying, playbackState.currentTrack?.id) {
+        val activeTrack = playbackState.currentTrack
+        if (activeTrack != null && (playbackState.isPlaying || playbackState.isPreparing)) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                if (!notifPromptedThisSession) {
+                    notifPromptedThisSession = true
+                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            } else {
+                com.example.audio.service.AntuPlaybackService.ensureStartedOrRefreshed(
+                    context,
+                    startForeground = true
+                )
+            }
+        }
+    }
+
+    val requestScan = {
+        val granted = ContextCompat.checkSelfPermission(context, audioPermission) == PackageManager.PERMISSION_GRANTED
+        if (granted) viewModel.scanDeviceMediaStore() else audioPermLauncher.launch(audioPermission)
+    }
+
+    // Pressing system 3-button Back or gesture Back on secondary tabs returns to Home before exiting
+    BackHandler(enabled = !showNowPlaying && !showAudioInfo && selectedTab != AppTab.HOME) {
+        viewModel.selectTab(AppTab.HOME)
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isExpanded = maxWidth >= 600.dp
+
+        val hasTrack = playbackState.currentTrack != null
+        val bottomListPadding = when {
+            isExpanded && hasTrack -> 112.dp
+            isExpanded -> 32.dp
+            hasTrack -> 168.dp
+            else -> 104.dp
+        }
+
+        Scaffold(
+            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+            containerColor = MaterialTheme.colorScheme.background,
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier
+                        .navigationBarsPadding()
+                        .padding(bottom = if (!isExpanded) (if (hasTrack) 144.dp else 82.dp) else 16.dp)
+                )
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (isExpanded && !showNowPlaying) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.background,
+                        windowInsets = WindowInsets.navigationBars.only(
+                            WindowInsetsSides.Start + WindowInsetsSides.Vertical
+                        )
+                    ) {
+                        AppTab.entries.forEach { tab ->
+                            val selected = selectedTab == tab
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { viewModel.selectTab(tab) },
+                                icon = { Icon(tabIcon(tab, selected), contentDescription = tab.label) },
+                                label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("nav_${tab.name.lowercase()}")
+                            )
+                        }
+                    }
+                    VerticalDivider(
+                        thickness = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                    )
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                    when (selectedTab) {
+                        AppTab.HOME -> HomeScreen(
+                            settings = settings,
+                            playbackState = playbackState,
+                            allTracks = allTracks,
+                            recentlyPlayed = recentlyPlayed,
+                            favorites = favoriteTracks,
+                            outputDevices = outputDevices,
+                            usbDevices = usbDevices,
+                            nativeMixerRateHz = viewModel.getNativeMixerRate(),
+                            onScanStorage = requestScan,
+                            onImportFolder = { folderPicker.launch(null) },
+                            onImportFile = { filePicker.launch(arrayOf("audio/*", "*/*")) },
+                            onOpenAudioLab = { viewModel.selectTab(AppTab.AUDIO_LAB) },
+                            onOpenAudioInfo = viewModel::openAudioInfo,
+                            onOpenLibrary = { viewModel.selectTab(AppTab.LIBRARY) },
+                            onPlayTrack = viewModel::playTrackList,
+                            onPlayTestSignal = viewModel::playTestSignal,
+                            bottomContentPadding = bottomListPadding
+                        )
+                        AppTab.LIBRARY -> LibraryScreen(
+                            allTracks = allTracks,
+                            tracks = filteredTracks,
+                            favorites = favoriteTracks,
+                            playlists = playlists,
+                            searchQuery = searchQuery,
+                            sortOrder = sortOrder,
+                            isScanning = isScanning,
+                            currentTrackId = playbackState.currentTrack?.id,
+                            onSearchChange = viewModel::setSearchQuery,
+                            onSortChange = viewModel::setSortOrder,
+                            onScanStorage = requestScan,
+                            onImportFolder = { folderPicker.launch(null) },
+                            onImportFile = { filePicker.launch(arrayOf("audio/*", "*/*")) },
+                            onPlayQueue = viewModel::playTrackList,
+                            onEnqueueNext = viewModel.playback::enqueueNext,
+                            onEnqueueLater = viewModel.playback::enqueueLater,
+                            onToggleFavorite = viewModel::toggleFavorite,
+                            onUpdateMetadata = viewModel::updateTrackMetadata,
+                            onDeleteTrack = viewModel::deleteTrack,
+                            onCreatePlaylist = viewModel::createPlaylist,
+                            onAddTrackToPlaylist = viewModel::addTrackToPlaylist,
+                            onDeletePlaylist = viewModel::deletePlaylist,
+                            observePlaylistTracks = viewModel::observePlaylistTracks,
+                            gestureControlsEnabled = settings.gestureControlsEnabled,
+                            bottomContentPadding = bottomListPadding
+                        )
+                        AppTab.AUDIO_LAB -> AudioLabScreen(
+                            settings = settings,
+                            playbackState = playbackState,
+                            engineStatuses = engineStatuses,
+                            testingEngineId = testingEngineId,
+                            engineTestResults = engineTestResults,
+                            spectrum = spectrum,
+                            waveform = waveform,
+                            outputDevices = outputDevices,
+                            usbDevices = usbDevices,
+                            nativeMixerRateHz = viewModel.getNativeMixerRate(),
+                            nativeFramesPerBuffer = viewModel.getNativeBufferFrames(),
+                            onSelectEngine = viewModel::setPreferredEngine,
+                            onSelectDecoder = viewModel::setPreferredDecoder,
+                            onSelectOutputDevice = viewModel::setPreferredOutputDevice,
+                            onRequestUsbPermission = viewModel::requestUsbPermission,
+                            onRefreshOutputs = viewModel::refreshHardwareOutputs,
+                            onReprobeEngines = viewModel::reprobeEngines,
+                            onRunEngineTest = viewModel::runEngineSelfTest,
+                            onShareDiagnostics = viewModel::shareDiagnosticReport,
+                            onPlayTestSignal = viewModel::playTestSignal,
+                            gestureControlsEnabled = settings.gestureControlsEnabled,
+                            bottomContentPadding = bottomListPadding
+                        )
+                        AppTab.DSP -> DspScreen(
+                            settings = settings,
+                            presets = dspPresets,
+                            onUpdateDsp = viewModel::updateDsp,
+                            onApplyPreset = viewModel::applyPreset,
+                            onSavePreset = viewModel::saveCurrentAsPreset,
+                            onDeletePreset = viewModel::deleteUserPreset,
+                            onSetResampler = viewModel::setResamplerMethod,
+                            onSetTargetSampleRate = viewModel::setTargetSampleRate,
+                            onBindOutputProfile = viewModel::bindPresetToOutputRoute,
+                            onToggleAutoSwitchProfile = viewModel::setAutoSwitchOutputProfile,
+                            bottomContentPadding = bottomListPadding
+                        )
+                        AppTab.SETTINGS -> SettingsScreen(
+                            settings = settings,
+                            logs = diagnosticLogs,
+                            nativeMixerRateHz = viewModel.getNativeMixerRate(),
+                            nativeFramesPerBuffer = viewModel.getNativeBufferFrames(),
+                            onSetThemeMode = viewModel::setThemeMode,
+                            onSetDynamicColor = viewModel::setDynamicColor,
+                            onSetAccentPalette = viewModel::setAccentPalette,
+                            onSetBitPerfect = viewModel::setBitPerfectMode,
+                            onSetAutoFallback = viewModel::setAutoFallback,
+                            onSetGapless = viewModel::setGapless,
+                            onSetGestureControls = viewModel::setGestureControls,
+                            onSetDsdMode = viewModel::setDsdMode,
+                            onSetBitDepth = viewModel::setBitDepthEncoding,
+                            onSetDeveloperMode = viewModel::setDeveloperMode,
+                            onShareDiagnostics = viewModel::shareDiagnosticReport,
+                            onClearLogs = viewModel::clearLogs,
+                            onScanStorage = requestScan,
+                            bottomContentPadding = bottomListPadding
+                        )
+                    }
+
+                    if (!showNowPlaying) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            if (hasTrack) {
+                                MiniPlayer(
+                                    state = playbackState,
+                                    onOpenNowPlaying = viewModel::openNowPlaying,
+                                    onTogglePlayPause = viewModel.playback::togglePlayPause,
+                                    onNext = viewModel.playback::skipNext,
+                                    onPrevious = viewModel.playback::skipPrevious,
+                                    gestureControlsEnabled = settings.gestureControlsEnabled,
+                                    modifier = Modifier.widthIn(max = 520.dp)
+                                )
+                                if (!isExpanded) {
+                                    Spacer(Modifier.height(8.dp))
+                                }
+                            }
+                            if (!isExpanded) {
+                                FloatingPillNavigationDock(
+                                    selectedTab = selectedTab,
+                                    onSelectTab = viewModel::selectTab,
+                                    gestureControlsEnabled = settings.gestureControlsEnabled,
+                                    modifier = Modifier.widthIn(max = 460.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Full-Screen Now Playing overlay
+        AnimatedVisibility(
+            visible = showNowPlaying && playbackState.currentTrack != null,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut()
+        ) {
+            NowPlayingScreen(
+                state = playbackState,
+                spectrum = spectrum,
+                waveform = waveform,
+                visualizerStyle = settings.visualizerStyle,
+                bitPerfectMode = settings.bitPerfectMode,
+                outputDevices = outputDevices,
+                preferredOutputDeviceId = settings.preferredOutputDeviceId,
+                onClose = viewModel::closeNowPlaying,
+                onTogglePlayPause = viewModel.playback::togglePlayPause,
+                onNext = viewModel.playback::skipNext,
+                onPrevious = viewModel.playback::skipPrevious,
+                onSeek = viewModel.playback::seekTo,
+                onToggleShuffle = viewModel.playback::toggleShuffle,
+                onCycleRepeat = viewModel.playback::cycleRepeatMode,
+                onVolumeChange = viewModel.playback::setVolume,
+                onToggleFavorite = { playbackState.currentTrack?.let(viewModel::toggleFavorite) },
+                onOpenAudioInfo = viewModel::openAudioInfo,
+                onOpenDsp = {
+                    viewModel.closeNowPlaying()
+                    viewModel.selectTab(AppTab.DSP)
+                },
+                onVisualizerStyleChange = viewModel::setVisualizerStyle,
+                onSelectOutputDevice = viewModel::setPreferredOutputDevice,
+                onPlayQueueIndex = { idx -> viewModel.playTrackList(playbackState.queue, idx) },
+                onRemoveFromQueue = viewModel.playback::removeFromQueue,
+                onSetSleepTimer = viewModel.playback::setSleepTimer,
+                gestureControlsEnabled = settings.gestureControlsEnabled
+            )
+        }
+
+        if (showAudioInfo) {
+            AudioInfoSheet(
+                state = playbackState,
+                nativeMixerRateHz = viewModel.getNativeMixerRate(),
+                onDismiss = viewModel::closeAudioInfo
+            )
+        }
+    }
+}
+
+@Composable
+private fun FloatingPillNavigationDock(
+    selectedTab: AppTab,
+    onSelectTab: (AppTab) -> Unit,
+    gestureControlsEnabled: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val swipeThresholdPx = remember(density) { with(density) { 54.dp.toPx() } }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(64.dp)
+            .then(
+                if (gestureControlsEnabled) {
+                    Modifier.pointerInput(selectedTab, swipeThresholdPx) {
+                        var totalX = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = { totalX = 0f },
+                            onDragCancel = { totalX = 0f },
+                            onDragEnd = {
+                                val entries = AppTab.entries
+                                val cur = entries.indexOf(selectedTab)
+                                when {
+                                    totalX <= -swipeThresholdPx && cur < entries.lastIndex -> {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onSelectTab(entries[cur + 1])
+                                    }
+                                    totalX >= swipeThresholdPx && cur > 0 -> {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onSelectTab(entries[cur - 1])
+                                    }
+                                }
+                                totalX = 0f
+                            },
+                            onHorizontalDrag = { change, dragAmount ->
+                                totalX += dragAmount
+                                if (kotlin.math.abs(totalX) > 10f) change.consume()
+                            }
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+            ),
+        shape = RoundedCornerShape(50),
+        color = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.96f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f)),
+        tonalElevation = 6.dp,
+        shadowElevation = 12.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceEvenly
+        ) {
+            AppTab.entries.forEach { tab ->
+                val selected = selectedTab == tab
+                val pillColor by animateColorAsState(
+                    targetValue = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                    animationSpec = tween(durationMillis = 200),
+                    label = "dock_pill_${tab.name}"
+                )
+                val contentTint by animateColorAsState(
+                    targetValue = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    animationSpec = tween(durationMillis = 200),
+                    label = "dock_tint_${tab.name}"
+                )
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(50.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(pillColor)
+                        .clickable { onSelectTab(tab) }
+                        .testTag("nav_${tab.name.lowercase()}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = tabIcon(tab, selected),
+                            contentDescription = tab.label,
+                            tint = contentTint,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.height(1.dp))
+                        Text(
+                            text = tab.label,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 9.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                letterSpacing = 0.1.sp
+                            ),
+                            color = contentTint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Clip
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun tabIcon(tab: AppTab, selected: Boolean) = when (tab) {
+    AppTab.HOME -> if (selected) Icons.Rounded.Home else Icons.Outlined.Home
+    AppTab.LIBRARY -> if (selected) Icons.Rounded.LibraryMusic else Icons.Outlined.LibraryMusic
+    AppTab.AUDIO_LAB -> if (selected) Icons.Rounded.Science else Icons.Outlined.Science
+    AppTab.DSP -> if (selected) Icons.Rounded.Equalizer else Icons.Outlined.Equalizer
+    AppTab.SETTINGS -> if (selected) Icons.Rounded.Settings else Icons.Outlined.Settings
+}
