@@ -7,14 +7,15 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -35,8 +36,9 @@ import kotlin.math.sin
 
 /**
  * Interactive scrubbable waveform seekbar for Now Playing.
- * Renders a deterministic 56-bar audio envelope per trackId with instant tap-to-seek,
- * smooth drag scrubbing, haptic detents, and Material You adaptive coloring.
+ * Renders a deterministic 56-bar audio envelope per trackId with immediate tap & continuous
+ * drag scrubbing inside a single gesture scope that consumes events so parent swipes/sheets
+ * never fight the scrub. Guarantees >= 48dp touch height.
  */
 @Composable
 fun InteractiveWaveformSeekbar(
@@ -52,6 +54,8 @@ fun InteractiveWaveformSeekbar(
     val haptic = LocalHapticFeedback.current
     val cs = MaterialTheme.colorScheme
     val clampedProgress = progress.coerceIn(0f, 1f)
+    val currentOnPreview by rememberUpdatedState(onSeekPreview)
+    val currentOnCommit by rememberUpdatedState(onSeekCommit)
 
     // Deterministic musical bar envelope seeded by trackId so each track has a stable shape
     val barHeights = remember(trackId, barCount) {
@@ -60,7 +64,6 @@ fun InteractiveWaveformSeekbar(
             seed = seed * 6364136223846793005L + 1442695040888963407L
             val rand = ((seed ushr 33) and 0x7FFF).toFloat() / 32767f
             val t = idx.toFloat() / (barCount - 1).coerceAtLeast(1)
-            // Musical song contour: softer intro/outro, richer choruses in middle
             val macro = (0.38f + 0.62f * sin(t * PI).toFloat()) *
                 (0.76f + 0.24f * abs(sin(t * PI * 3.0).toFloat()))
             (0.22f + macro * (0.42f + 0.58f * rand)).coerceIn(0.18f, 1.0f)
@@ -92,34 +95,30 @@ fun InteractiveWaveformSeekbar(
                 contentDescription = "Track progress waveform seekbar"
                 progressBarRangeInfo = ProgressBarRangeInfo(clampedProgress, 0f..1f)
             }
-            .pointerInput(Unit) {
-                detectTapGestures { offset ->
-                    val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+            .pointerInput(trackId) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val widthPx = size.width.coerceAtLeast(1).toFloat()
+                    var latestFrac = (down.position.x / widthPx).coerceIn(0f, 1f)
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onSeekCommit(frac)
-                }
-            }
-            .pointerInput(Unit) {
-                var latestFrac = clampedProgress
-                detectHorizontalDragGestures(
-                    onDragStart = { offset ->
-                        latestFrac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onSeekPreview(latestFrac)
-                    },
-                    onHorizontalDrag = { change, _ ->
+                    currentOnPreview(latestFrac)
+
+                    val pointerId = down.id
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (!change.pressed) {
+                            change.consume()
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            currentOnCommit(latestFrac)
+                            break
+                        }
                         change.consume()
-                        latestFrac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        onSeekPreview(latestFrac)
-                    },
-                    onDragEnd = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onSeekCommit(latestFrac)
-                    },
-                    onDragCancel = {
-                        onSeekCommit(latestFrac)
+                        latestFrac = (change.position.x / widthPx).coerceIn(0f, 1f)
+                        currentOnPreview(latestFrac)
                     }
-                )
+                }
             }
     ) {
         val w = size.width
@@ -163,10 +162,17 @@ fun InteractiveWaveformSeekbar(
             )
         }
 
-        // Crisp vertical playhead cursor pill
-        val headW = if (isDragging) 4.dp.toPx() else 2.5.dp.toPx()
+        // Crisp vertical playhead cursor pill with subtle halo while scrubbing
+        val headW = if (isDragging) 4.5.dp.toPx() else 2.5.dp.toPx()
         val headH = if (isDragging) h * 0.96f else h * 0.86f
         val clampedX = playheadX.coerceIn(headW / 2f, w - headW / 2f)
+        if (isDragging) {
+            drawCircle(
+                color = cs.primary.copy(alpha = 0.24f),
+                radius = 12.dp.toPx(),
+                center = Offset(clampedX, centerY)
+            )
+        }
         drawRoundRect(
             color = thumbColor,
             topLeft = Offset(clampedX - headW / 2f, centerY - headH / 2f),

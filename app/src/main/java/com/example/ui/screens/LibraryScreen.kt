@@ -271,8 +271,8 @@ fun LibraryScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
-                Text("Library", style = MaterialTheme.typography.headlineLarge)
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text("Library", style = MaterialTheme.typography.headlineLarge, maxLines = 1)
                 Text(
                     text = if (gestureControlsEnabled) {
                         "${tracks.size} tracks · Swipe to switch tabs"
@@ -280,7 +280,9 @@ fun LibraryScreen(
                         "${tracks.size} tracks · Local & SAF"
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Row {

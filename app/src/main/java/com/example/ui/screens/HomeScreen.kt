@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -51,6 +52,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -109,46 +111,63 @@ fun HomeScreen(
     val swipeThresholdPx = remember(density) { with(density) { 64.dp.toPx() } }
     val cs = MaterialTheme.colorScheme
 
-    LazyColumn(
+    Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(cs.background),
-        contentPadding = PaddingValues(top = 12.dp, bottom = bottomContentPadding),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+            .background(cs.background)
     ) {
-        // 1. Clean Header (Logo + Wordmark + Info Shortcut)
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+        // 1. Pinned Top App Header with opaque backing (never scrolls away or bleeds through)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = cs.background,
+            tonalElevation = 0.dp
+        ) {
+            Column {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    AnimatedAntuLogo(size = 42.dp, isPlaying = playbackState.isPlaying)
-                    Spacer(Modifier.width(12.dp))
-                    AntuMusicWordmark(
-                        style = MaterialTheme.typography.headlineSmall.copy(
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = (-0.5).sp
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        AnimatedAntuLogo(size = 42.dp, isPlaying = playbackState.isPlaying)
+                        Spacer(Modifier.width(12.dp))
+                        AntuMusicWordmark(
+                            style = MaterialTheme.typography.headlineSmall.copy(
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = (-0.5).sp
+                            )
                         )
-                    )
+                    }
+                    FilledTonalIconButton(
+                        onClick = onOpenAudioInfo,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = cs.surfaceContainerHigh,
+                            contentColor = cs.onSurface
+                        )
+                    ) {
+                        Icon(Icons.Rounded.Info, contentDescription = "Audio signal info", modifier = Modifier.size(20.dp))
+                    }
                 }
-                FilledTonalIconButton(
-                    onClick = onOpenAudioInfo,
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = cs.surfaceContainerHigh,
-                        contentColor = cs.onSurface
-                    )
-                ) {
-                    Icon(Icons.Rounded.Info, contentDescription = "Audio signal info", modifier = Modifier.size(20.dp))
-                }
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = cs.outlineVariant.copy(alpha = 0.35f)
+                )
             }
         }
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .background(cs.background),
+            contentPadding = PaddingValues(top = 14.dp, bottom = bottomContentPadding),
+            verticalArrangement = Arrangement.spacedBy(18.dp)
+        ) {
 
         // 2. Full-Width Hero Featured / Scan Card
         item {
@@ -466,6 +485,7 @@ fun HomeScreen(
             }
         }
     }
+    }
 }
 
 @Composable
@@ -500,25 +520,31 @@ private fun HomeActionTile(
 ) {
     Surface(
         modifier = modifier
-            .height(52.dp)
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(20.dp))
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.secondaryContainer
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(17.dp))
-            Spacer(Modifier.width(5.dp))
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(22.dp)
+            )
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                softWrap = true
             )
         }
     }

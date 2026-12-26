@@ -156,6 +156,41 @@ fun NowPlayingScreen(
     var showQueueSheet by remember { mutableStateOf(false) }
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
+    var pendingSeekFraction by remember { mutableStateOf<Float?>(null) }
+
+    var isVolumeDragging by remember { mutableStateOf(false) }
+    var dragVolume by remember { mutableFloatStateOf(state.volume) }
+    var pendingVolume by remember { mutableStateOf<Float?>(null) }
+
+    // Reset pending holds when switching tracks
+    LaunchedEffect(track.id) {
+        isDragging = false
+        pendingSeekFraction = null
+    }
+    // Hold committed seek target briefly until playback telemetry catches up (prevents snap-back)
+    LaunchedEffect(pendingSeekFraction, state.positionMs, state.durationMs) {
+        val target = pendingSeekFraction ?: return@LaunchedEffect
+        val duration = state.durationMs
+        if (duration > 0L) {
+            val targetMs = (target * duration).toLong()
+            if (abs(state.positionMs - targetMs) <= 1500L) {
+                pendingSeekFraction = null
+                return@LaunchedEffect
+            }
+        }
+        delay(1200L)
+        pendingSeekFraction = null
+    }
+    // Hold committed volume target briefly so external callbacks never fight the thumb
+    LaunchedEffect(pendingVolume, state.volume) {
+        val target = pendingVolume ?: return@LaunchedEffect
+        if (abs(state.volume - target) <= 0.02f) {
+            pendingVolume = null
+            return@LaunchedEffect
+        }
+        delay(800L)
+        pendingVolume = null
+    }
 
     var stageDragX by remember { mutableFloatStateOf(0f) }
     var dismissDragY by remember { mutableFloatStateOf(0f) }
@@ -183,9 +218,24 @@ fun NowPlayingScreen(
         label = "np_dismiss_drag_y"
     )
 
-    val progressFraction = if (isDragging) dragFraction else if (state.durationMs > 0) {
+    val liveFraction = if (state.durationMs > 0) {
         (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
+    val progressFraction = when {
+        isDragging -> dragFraction
+        pendingSeekFraction != null -> pendingSeekFraction!!
+        else -> liveFraction
+    }
+    val displayedPositionMs = if (isDragging || pendingSeekFraction != null) {
+        (progressFraction * state.durationMs).toLong()
+    } else {
+        state.positionMs
+    }
+    val displayedVolume = when {
+        isVolumeDragging -> dragVolume
+        pendingVolume != null -> pendingVolume!!
+        else -> state.volume
+    }
 
     // Calm morphing Play/Pause corner radius
     val playCorner by animateDpAsState(
@@ -787,7 +837,7 @@ fun NowPlayingScreen(
 
             Spacer(Modifier.height(gapSm))
 
-            // Interactive Waveform Seekbar
+            // Interactive Waveform Seekbar (zero snap-back scrubbing + tap)
             InteractiveWaveformSeekbar(
                 progress = progressFraction,
                 trackId = track.id,
@@ -795,11 +845,17 @@ fun NowPlayingScreen(
                 isDragging = isDragging,
                 onSeekPreview = { frac ->
                     isDragging = true
+                    pendingSeekFraction = null
                     dragFraction = frac
                 },
                 onSeekCommit = { frac ->
+                    val clamped = frac.coerceIn(0f, 1f)
+                    pendingSeekFraction = clamped
+                    dragFraction = clamped
                     isDragging = false
-                    onSeek((frac * state.durationMs).toLong())
+                    if (state.durationMs > 0L) {
+                        onSeek((clamped * state.durationMs).toLong())
+                    }
                 },
                 modifier = Modifier.fillMaxWidth()
             )
@@ -808,9 +864,9 @@ fun NowPlayingScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    formatDuration(if (isDragging) (dragFraction * state.durationMs).toLong() else state.positionMs),
+                    formatDuration(displayedPositionMs),
                     style = MaterialTheme.typography.labelSmall,
-                    color = cs.onSurfaceVariant
+                    color = if (isDragging) cs.primary else cs.onSurfaceVariant
                 )
                 Text(
                     formatDuration(state.durationMs),
@@ -915,8 +971,20 @@ fun NowPlayingScreen(
                         modifier = Modifier.size(18.dp)
                     )
                     Slider(
-                        value = state.volume,
-                        onValueChange = onVolumeChange,
+                        value = displayedVolume.coerceIn(0f, 1f),
+                        onValueChange = { v ->
+                            val clamped = v.coerceIn(0f, 1f)
+                            isVolumeDragging = true
+                            pendingVolume = null
+                            dragVolume = clamped
+                            onVolumeChange(clamped)
+                        },
+                        onValueChangeFinished = {
+                            val finalVol = dragVolume.coerceIn(0f, 1f)
+                            pendingVolume = finalVol
+                            isVolumeDragging = false
+                            onVolumeChange(finalVol)
+                        },
                         enabled = !bitPerfectMode,
                         colors = SliderDefaults.colors(
                             thumbColor = cs.primary,
@@ -926,11 +994,14 @@ fun NowPlayingScreen(
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
+                            .testTag("np_volume_slider")
                     )
                     Text(
-                        if (bitPerfectMode) "UNITY" else "${(state.volume * 100).toInt()}%",
+                        text = if (bitPerfectMode) "UNITY" else "${(displayedVolume * 100).toInt()}%",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (bitPerfectMode) SignalEmerald else cs.onSurfaceVariant
+                        color = if (bitPerfectMode) SignalEmerald else if (isVolumeDragging) cs.primary else cs.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier.widthIn(min = 42.dp)
                     )
                 } else {
                     Spacer(Modifier.weight(1f))

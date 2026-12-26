@@ -31,9 +31,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.mandatorySystemGestures
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
@@ -74,12 +78,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -235,11 +241,28 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
         val isExpanded = maxWidth >= 600.dp
 
         val hasTrack = playbackState.currentTrack != null
+        val navBarInsets = WindowInsets.navigationBars.asPaddingValues()
+        val mandatoryInsets = WindowInsets.mandatorySystemGestures.asPaddingValues()
+        val layoutDirection = LocalLayoutDirection.current
+        // Adapt dynamically to both classic 3-button navigation (~48dp) and gesture pill (~16-24dp)
+        val systemBottomDp = maxOf(
+            navBarInsets.calculateBottomPadding(),
+            mandatoryInsets.calculateBottomPadding()
+        )
+        val systemStartDp = mandatoryInsets.calculateStartPadding(layoutDirection)
+        val systemEndDp = mandatoryInsets.calculateEndPadding(layoutDirection)
+        val dockHorizontalPad = maxOf(16.dp, minOf(maxOf(systemStartDp, systemEndDp), 28.dp))
+        val dockZoneHeight = if (isExpanded) 0.dp else 76.dp
+        val miniPlayerZoneHeight = if (hasTrack) 78.dp else 0.dp
+
         val bottomListPadding = when {
-            isExpanded && hasTrack -> 108.dp
-            isExpanded -> 28.dp
-            hasTrack -> 178.dp
-            else -> 112.dp
+            isExpanded && hasTrack -> miniPlayerZoneHeight + systemBottomDp + 24.dp
+            isExpanded -> systemBottomDp + 24.dp
+            else -> dockZoneHeight + miniPlayerZoneHeight + systemBottomDp + 20.dp
+        }
+        val snackbarBottomPadding = when {
+            isExpanded -> if (hasTrack) miniPlayerZoneHeight + systemBottomDp + 12.dp else systemBottomDp + 16.dp
+            else -> dockZoneHeight + miniPlayerZoneHeight + systemBottomDp + 10.dp
         }
 
         Scaffold(
@@ -248,9 +271,7 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
             snackbarHost = {
                 SnackbarHost(
                     hostState = snackbarHostState,
-                    modifier = Modifier
-                        .navigationBarsPadding()
-                        .padding(bottom = if (!isExpanded) (if (hasTrack) 162.dp else 98.dp) else 16.dp)
+                    modifier = Modifier.padding(bottom = snackbarBottomPadding)
                 )
             }
         ) { innerPadding ->
@@ -393,34 +414,58 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                     }
 
                     if (!showNowPlaying) {
+                        val bg = MaterialTheme.colorScheme.background
                         Column(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth(),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            if (hasTrack) {
-                                MiniPlayer(
-                                    state = playbackState,
-                                    onOpenNowPlaying = viewModel::openNowPlaying,
-                                    onTogglePlayPause = viewModel.playback::togglePlayPause,
-                                    onNext = viewModel.playback::skipNext,
-                                    onPrevious = viewModel.playback::skipPrevious,
-                                    gestureControlsEnabled = settings.gestureControlsEnabled,
-                                    modifier = Modifier
-                                        .padding(
-                                            horizontal = 16.dp,
-                                            vertical = if (isExpanded) 12.dp else 8.dp
+                            // Short feathered transition so scrolled text clears cleanly before dock/nav bar
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(if (hasTrack) 18.dp else 14.dp)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(bg.copy(alpha = 0f), bg)
                                         )
-                                        .widthIn(max = 560.dp)
-                                )
-                            }
-                            if (!isExpanded) {
-                                FloatingPillNavigationDock(
-                                    selectedTab = selectedTab,
-                                    onSelectTab = viewModel::selectTab,
-                                    gestureControlsEnabled = settings.gestureControlsEnabled
-                                )
+                                    )
+                            )
+                            // Solid opaque backing across mini-player, floating dock, and system nav zone
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(bg)
+                                    .then(
+                                        if (isExpanded) Modifier.navigationBarsPadding() else Modifier
+                                    ),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                if (hasTrack) {
+                                    MiniPlayer(
+                                        state = playbackState,
+                                        onOpenNowPlaying = viewModel::openNowPlaying,
+                                        onTogglePlayPause = viewModel.playback::togglePlayPause,
+                                        onNext = viewModel.playback::skipNext,
+                                        onPrevious = viewModel.playback::skipPrevious,
+                                        gestureControlsEnabled = settings.gestureControlsEnabled,
+                                        modifier = Modifier
+                                            .padding(
+                                                horizontal = dockHorizontalPad,
+                                                vertical = if (isExpanded) 12.dp else 8.dp
+                                            )
+                                            .widthIn(max = 560.dp)
+                                    )
+                                }
+                                if (!isExpanded) {
+                                    FloatingPillNavigationDock(
+                                        selectedTab = selectedTab,
+                                        onSelectTab = viewModel::selectTab,
+                                        horizontalPadding = dockHorizontalPad,
+                                        gestureControlsEnabled = settings.gestureControlsEnabled
+                                    )
+                                }
                             }
                         }
                     }
@@ -483,6 +528,7 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
 private fun FloatingPillNavigationDock(
     selectedTab: AppTab,
     onSelectTab: (AppTab) -> Unit,
+    horizontalPadding: androidx.compose.ui.unit.Dp = 16.dp,
     gestureControlsEnabled: Boolean = true,
     modifier: Modifier = Modifier
 ) {
@@ -494,7 +540,7 @@ private fun FloatingPillNavigationDock(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+            .padding(start = horizontalPadding, end = horizontalPadding, bottom = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Surface(
