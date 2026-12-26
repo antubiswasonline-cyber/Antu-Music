@@ -90,7 +90,9 @@ class UncompressedPcmDecoder : AudioDecoder {
         stream?.close()
         val ctx = contextRef ?: return
         val uri = trackUri ?: return
-        val input = BufferedInputStream(ctx.contentResolver.openInputStream(uri), 65536)
+        val raw = ctx.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Unable to open audio stream for $uri")
+        val input = BufferedInputStream(raw, 65536)
         val skipTarget = dataOffset + frameOffset * bytesPerFrame
         var skipped = 0L
         while (skipped < skipTarget) {
@@ -235,7 +237,7 @@ class UncompressedPcmDecoder : AudioDecoder {
             val chunkHdr = ByteArray(8)
             var foundFmt = false
 
-            while (pos < 2_000_000L) {
+            while (pos < 16_000_000L) {
                 if (!readExact(raw, chunkHdr, 8)) break
                 val id = String(chunkHdr, 0, 4, Charsets.US_ASCII)
                 val size = readLeU32(chunkHdr, 4)
@@ -270,6 +272,9 @@ class UncompressedPcmDecoder : AudioDecoder {
                     }
                     "data" -> {
                         if (!foundFmt) return null
+                        if (sampleRate !in 8000..768000 || channels !in 1..32 || bits !in setOf(8, 16, 24, 32)) {
+                            return null
+                        }
                         val actualSize = if (rf64DataSize > 0 && size == 0xFFFFFFFFL) rf64DataSize else size
                         return PcmHeader(container, sampleRate, bits, channels, format, false, pos, actualSize)
                     }
@@ -291,7 +296,7 @@ class UncompressedPcmDecoder : AudioDecoder {
             var foundComm = false
             val chunkHdr = ByteArray(8)
 
-            while (pos < 2_000_000L) {
+            while (pos < 16_000_000L) {
                 if (!readExact(raw, chunkHdr, 8)) break
                 val id = String(chunkHdr, 0, 4, Charsets.US_ASCII)
                 val size = readBeU32(chunkHdr, 4)
@@ -313,6 +318,9 @@ class UncompressedPcmDecoder : AudioDecoder {
                     }
                     "SSND" -> {
                         if (!foundComm) return null
+                        if (sampleRate !in 8000..768000 || channels !in 1..32 || bits !in setOf(8, 16, 24, 32)) {
+                            return null
+                        }
                         val ssndHdr = ByteArray(8)
                         if (!readExact(raw, ssndHdr, 8)) return null
                         val ssndOffset = readBeU32(ssndHdr, 0)

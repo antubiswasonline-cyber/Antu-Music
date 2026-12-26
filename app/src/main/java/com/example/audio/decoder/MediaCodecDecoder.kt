@@ -27,7 +27,10 @@ class MediaCodecDecoder : AudioDecoder {
 
     private var inputEof = false
     private var outputEof = false
+    @Volatile
     private var sampleRateHz = 44100
+    val currentSampleRateHz: Int
+        get() = sampleRateHz
     private var channels = 2
     private var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
 
@@ -44,83 +47,120 @@ class MediaCodecDecoder : AudioDecoder {
 
     override fun open(context: Context, track: AudioTrackItem): DecodedFormatInfo {
         close()
-        val ext = MediaExtractor()
-        val uri = Uri.parse(track.uriString)
-        ext.setDataSource(context, uri, null)
+        var ext: MediaExtractor? = null
+        var mc: MediaCodec? = null
+        try {
+            ext = MediaExtractor()
+            val uri = Uri.parse(track.uriString)
+            ext.setDataSource(context, uri, null)
 
-        var audioTrackIndex = -1
-        var format: MediaFormat? = null
-        for (i in 0 until ext.trackCount) {
-            val f = ext.getTrackFormat(i)
-            val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
-            if (mime.startsWith("audio/")) {
-                audioTrackIndex = i
-                format = f
-                break
+            var audioTrackIndex = -1
+            var format: MediaFormat? = null
+            for (i in 0 until ext.trackCount) {
+                val f = ext.getTrackFormat(i)
+                val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    format = f
+                    break
+                }
             }
-        }
-        if (audioTrackIndex < 0 || format == null) {
-            ext.release()
-            throw IllegalStateException("No decodable audio stream found in ${track.fileName}")
-        }
+            if (audioTrackIndex < 0 || format == null) {
+                throw IllegalStateException("No decodable audio stream found in ${track.fileName}")
+            }
 
-        ext.selectTrack(audioTrackIndex)
-        val mime = format.getString(MediaFormat.KEY_MIME)!!
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            format.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_FLOAT)
-        }
+            ext.selectTrack(audioTrackIndex)
+            val mime = format.getString(MediaFormat.KEY_MIME)
+                ?: throw IllegalStateException("Missing audio MIME type in ${track.fileName}")
 
-        val mc = MediaCodec.createDecoderByType(mime)
-        mc.configure(format, null, null, 0)
-        mc.start()
+            mc = configureDecoderWithFallback(mime, format)
+            mc.start()
 
-        val outFmt = mc.outputFormat
-        sampleRateHz = outFmt.getIntegerOrDefault(
-            MediaFormat.KEY_SAMPLE_RATE,
-            format.getIntegerOrDefault(MediaFormat.KEY_SAMPLE_RATE, 44100)
-        )
-        channels = max(
-            1,
-            outFmt.getIntegerOrDefault(
-                MediaFormat.KEY_CHANNEL_COUNT,
-                format.getIntegerOrDefault(MediaFormat.KEY_CHANNEL_COUNT, 2)
+            val outFmt = mc.outputFormat
+            sampleRateHz = max(
+                8000,
+                outFmt.getIntegerOrDefault(
+                    MediaFormat.KEY_SAMPLE_RATE,
+                    format.getIntegerOrDefault(MediaFormat.KEY_SAMPLE_RATE, 44100)
+                )
             )
-        )
-        pcmEncoding = if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-            outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
-        } else AudioFormat.ENCODING_PCM_16BIT
+            channels = max(
+                1,
+                outFmt.getIntegerOrDefault(
+                    MediaFormat.KEY_CHANNEL_COUNT,
+                    format.getIntegerOrDefault(MediaFormat.KEY_CHANNEL_COUNT, 2)
+                )
+            )
+            pcmEncoding = if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else AudioFormat.ENCODING_PCM_16BIT
 
-        val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
-            format.getLong(MediaFormat.KEY_DURATION)
-        } else track.durationMs * 1000L
+            val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                format.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(0L)
+            } else (track.durationMs * 1000L).coerceAtLeast(0L)
 
-        val bits = when {
-            format.containsKey("bits-per-sample") -> format.getInteger("bits-per-sample")
-            pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT -> 32
-            track.bitDepth > 0 -> track.bitDepth
-            else -> 16
+            val bits = when {
+                format.containsKey("bits-per-sample") -> format.getInteger("bits-per-sample").coerceAtLeast(8)
+                pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT -> 32
+                pcmEncoding == AudioFormat.ENCODING_PCM_8BIT -> 8
+                track.bitDepth > 0 -> track.bitDepth
+                else -> 16
+            }
+
+            extractor = ext
+            codec = mc
+            inputEof = false
+            outputEof = false
+            carryReadFrames = 0
+            carryWriteFrames = 0
+
+            val codecShort = mime.substringAfter("audio/").uppercase().take(8)
+            return DecodedFormatInfo(
+                decoderId = id,
+                implementationName = mc.name,
+                container = track.container.ifBlank { track.fileName.substringAfterLast('.', "AUDIO").uppercase() },
+                codec = codecShort,
+                sampleRateHz = sampleRateHz,
+                bitDepth = bits,
+                channels = channels,
+                durationMs = durationUs / 1000L,
+                isDsd = false,
+                dsdOutputModeLabel = "PCM Direct"
+            )
+        } catch (t: Throwable) {
+            runCatching { mc?.stop() }
+            runCatching { mc?.release() }
+            runCatching { ext?.release() }
+            throw t
         }
+    }
 
-        extractor = ext
-        codec = mc
-        inputEof = false
-        outputEof = false
-        carryReadFrames = 0
-        carryWriteFrames = 0
+    private fun configureDecoderWithFallback(mime: String, format: MediaFormat): MediaCodec {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val floatAttempt = runCatching {
+                val candidate = MediaCodec.createDecoderByType(mime)
+                try {
+                    format.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_FLOAT)
+                    candidate.configure(format, null, null, 0)
+                    candidate
+                } catch (t: Throwable) {
+                    runCatching { candidate.release() }
+                    throw t
+                }
+            }.getOrNull()
+            if (floatAttempt != null) return floatAttempt
 
-        val codecShort = mime.substringAfter("audio/").uppercase().take(8)
-        return DecodedFormatInfo(
-            decoderId = id,
-            implementationName = mc.name,
-            container = track.container.ifBlank { track.fileName.substringAfterLast('.', "AUDIO").uppercase() },
-            codec = codecShort,
-            sampleRateHz = sampleRateHz,
-            bitDepth = bits,
-            channels = channels,
-            durationMs = durationUs / 1000L,
-            isDsd = false,
-            dsdOutputModeLabel = "PCM Direct"
-        )
+            // Retry with decoder default PCM encoding (e.g., 16-bit) when OEM codecs reject float
+            runCatching { format.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT) }
+        }
+        val fallbackCodec = MediaCodec.createDecoderByType(mime)
+        try {
+            fallbackCodec.configure(format, null, null, 0)
+            return fallbackCodec
+        } catch (t: Throwable) {
+            runCatching { fallbackCodec.release() }
+            throw t
+        }
     }
 
     override fun readFrames(outStereo: FloatArray, maxFrames: Int): Int {
@@ -134,7 +174,7 @@ class MediaCodecDecoder : AudioDecoder {
 
         var written = 0
         var emptyLoops = 0
-        while (written < maxFrames && !outputEof && emptyLoops < 32) {
+        while (written < maxFrames && !outputEof && emptyLoops < 80) {
             // Feed input buffers
             if (!inputEof) {
                 val inIdx = mc.dequeueInputBuffer(4000L)
@@ -146,7 +186,8 @@ class MediaCodecDecoder : AudioDecoder {
                             mc.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputEof = true
                         } else {
-                            mc.queueInputBuffer(inIdx, 0, size, ext.sampleTime, 0)
+                            val sampleTime = ext.sampleTime.coerceAtLeast(0L)
+                            mc.queueInputBuffer(inIdx, 0, size, sampleTime, 0)
                             ext.advance()
                         }
                     }
@@ -158,12 +199,15 @@ class MediaCodecDecoder : AudioDecoder {
             when {
                 outIdx >= 0 -> {
                     emptyLoops = 0
-                    val outBuf = mc.getOutputBuffer(outIdx)
-                    if (outBuf != null && bufferInfo.size > 0) {
-                        outBuf.position(bufferInfo.offset)
-                        outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                        outBuf.order(ByteOrder.LITTLE_ENDIAN)
-                        written += decodePcmOutput(outBuf, outStereo, written, maxFrames - written)
+                    val isCodecConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                    if (!isCodecConfig && bufferInfo.size > 0) {
+                        val outBuf = mc.getOutputBuffer(outIdx)
+                        if (outBuf != null) {
+                            outBuf.position(bufferInfo.offset)
+                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                            outBuf.order(ByteOrder.LITTLE_ENDIAN)
+                            written += decodePcmOutput(outBuf, outStereo, written, maxFrames - written)
+                        }
                     }
                     mc.releaseOutputBuffer(outIdx, false)
                     if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -172,7 +216,7 @@ class MediaCodecDecoder : AudioDecoder {
                 }
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     val nf = mc.outputFormat
-                    sampleRateHz = nf.getIntegerOrDefault(MediaFormat.KEY_SAMPLE_RATE, sampleRateHz)
+                    sampleRateHz = max(8000, nf.getIntegerOrDefault(MediaFormat.KEY_SAMPLE_RATE, sampleRateHz))
                     channels = max(1, nf.getIntegerOrDefault(MediaFormat.KEY_CHANNEL_COUNT, channels))
                     if (nf.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
                         pcmEncoding = nf.getInteger(MediaFormat.KEY_PCM_ENCODING)
@@ -191,8 +235,14 @@ class MediaCodecDecoder : AudioDecoder {
         dstOffsetFrames: Int,
         dstSpaceFrames: Int
     ): Int {
-        val bps = if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
-        val totalFrames = buf.remaining() / (bps * channels)
+        val bps = when (pcmEncoding) {
+            AudioFormat.ENCODING_PCM_FLOAT -> 4
+            AudioFormat.ENCODING_PCM_8BIT -> 1
+            else -> 2
+        }
+        val frameBytes = bps * channels
+        if (frameBytes <= 0) return 0
+        val totalFrames = buf.remaining() / frameBytes
         if (totalFrames <= 0) return 0
 
         val neededCarry = max(0, totalFrames - dstSpaceFrames)
@@ -204,17 +254,32 @@ class MediaCodecDecoder : AudioDecoder {
 
         var directWritten = 0
         for (f in 0 until totalFrames) {
-            val l: Float
-            val r: Float
-            if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                l = buf.float.coerceIn(-1f, 1f)
-                r = if (channels >= 2) buf.float.coerceIn(-1f, 1f) else l
-                for (c in 2 until channels) buf.float
+            var l = 0f
+            var r = 0f
+            if (channels == 1) {
+                val s = readSampleAsFloat(buf)
+                l = s
+                r = s
+            } else if (channels == 2) {
+                l = readSampleAsFloat(buf)
+                r = readSampleAsFloat(buf)
             } else {
-                l = buf.short / 32768f
-                r = if (channels >= 2) buf.short / 32768f else l
-                for (c in 2 until channels) buf.short
+                // ITU-style stereo fold-down for 3.0 / 5.1 / 7.1 FLAC & Opus streams
+                val fl = readSampleAsFloat(buf)
+                val fr = readSampleAsFloat(buf)
+                val fc = if (channels >= 3) readSampleAsFloat(buf) else 0f
+                val lfe = if (channels >= 4) readSampleAsFloat(buf) else 0f
+                var remL = 0f
+                var remR = 0f
+                for (c in 4 until channels) {
+                    val s = readSampleAsFloat(buf)
+                    if (c % 2 == 0) remL += s else remR += s
+                }
+                val norm = 1f / (1f + 0.707f + if (channels > 4) 0.5f else 0f)
+                l = ((fl + fc * 0.707f + lfe * 0.25f + remL * 0.5f) * norm).coerceIn(-1f, 1f)
+                r = ((fr + fc * 0.707f + lfe * 0.25f + remR * 0.5f) * norm).coerceIn(-1f, 1f)
             }
+
             if (directWritten < dstSpaceFrames) {
                 val i = (dstOffsetFrames + directWritten) * 2
                 outStereo[i] = l
@@ -230,6 +295,15 @@ class MediaCodecDecoder : AudioDecoder {
         return directWritten
     }
 
+    private fun readSampleAsFloat(buf: java.nio.ByteBuffer): Float = when (pcmEncoding) {
+        AudioFormat.ENCODING_PCM_FLOAT -> {
+            val v = buf.float
+            if (v.isFinite()) v.coerceIn(-1f, 1f) else 0f
+        }
+        AudioFormat.ENCODING_PCM_8BIT -> ((buf.get().toInt() and 0xFF) - 128) / 128f
+        else -> buf.short / 32768f
+    }
+
     private fun drainCarry(outStereo: FloatArray, maxFrames: Int): Int {
         val avail = carryWriteFrames - carryReadFrames
         val take = min(avail, maxFrames)
@@ -241,8 +315,8 @@ class MediaCodecDecoder : AudioDecoder {
     override fun seekTo(positionMs: Long) {
         val ext = extractor ?: return
         val mc = codec ?: return
-        ext.seekTo(positionMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-        mc.flush()
+        ext.seekTo(positionMs.coerceAtLeast(0L) * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+        runCatching { mc.flush() }
         inputEof = false
         outputEof = false
         carryReadFrames = 0
@@ -255,6 +329,8 @@ class MediaCodecDecoder : AudioDecoder {
         codec = null
         runCatching { extractor?.release() }
         extractor = null
+        carryReadFrames = 0
+        carryWriteFrames = 0
     }
 
     private fun MediaFormat.getIntegerOrDefault(key: String, default: Int): Int =

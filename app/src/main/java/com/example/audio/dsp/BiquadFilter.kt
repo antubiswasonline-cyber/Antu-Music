@@ -22,7 +22,8 @@ class StereoBiquad {
     private var bypass = true
 
     fun setPeaking(sampleRate: Double, freqHz: Double, gainDb: Double, q: Double) {
-        if (kotlin.math.abs(gainDb) < 0.02 || freqHz <= 10.0 || freqHz >= sampleRate * 0.48) {
+        if (!sampleRate.isFinite() || sampleRate <= 0.0 || kotlin.math.abs(gainDb) < 0.02 || freqHz <= 10.0 || freqHz >= sampleRate * 0.48) {
+            if (!bypass) reset()
             bypass = true; return
         }
         val a = 10.0.pow(gainDb / 40.0)
@@ -40,7 +41,8 @@ class StereoBiquad {
     }
 
     fun setLowShelf(sampleRate: Double, freqHz: Double, gainDb: Double, q: Double = 0.7071) {
-        if (kotlin.math.abs(gainDb) < 0.02 || freqHz <= 10.0 || freqHz >= sampleRate * 0.48) {
+        if (!sampleRate.isFinite() || sampleRate <= 0.0 || kotlin.math.abs(gainDb) < 0.02 || freqHz <= 10.0 || freqHz >= sampleRate * 0.48) {
+            if (!bypass) reset()
             bypass = true; return
         }
         val a = 10.0.pow(gainDb / 40.0)
@@ -60,7 +62,8 @@ class StereoBiquad {
     }
 
     fun setHighShelf(sampleRate: Double, freqHz: Double, gainDb: Double, q: Double = 0.7071) {
-        if (kotlin.math.abs(gainDb) < 0.02 || freqHz <= 10.0 || freqHz >= sampleRate * 0.48) {
+        if (!sampleRate.isFinite() || sampleRate <= 0.0 || kotlin.math.abs(gainDb) < 0.02 || freqHz <= 10.0 || freqHz >= sampleRate * 0.48) {
+            if (!bypass) reset()
             bypass = true; return
         }
         val a = 10.0.pow(gainDb / 40.0)
@@ -108,16 +111,28 @@ class StereoBiquad {
     }
 
     fun processLeft(x: Double): Double {
-        if (bypass) return x
-        val y = b0 * x + b1 * x1L + b2 * x2L - a1 * y1L - a2 * y2L
-        x2L = x1L; x1L = x; y2L = y1L; y1L = y
+        if (bypass) return if (x.isFinite()) x else 0.0
+        val safeX = if (x.isFinite()) x else 0.0
+        var y = b0 * safeX + b1 * x1L + b2 * x2L - a1 * y1L - a2 * y2L
+        if (!y.isFinite()) {
+            x1L = 0.0; x2L = 0.0; y1L = 0.0; y2L = 0.0
+            return 0.0
+        }
+        if (kotlin.math.abs(y) < 1e-24) y = 0.0
+        x2L = x1L; x1L = safeX; y2L = y1L; y1L = y
         return y
     }
 
     fun processRight(x: Double): Double {
-        if (bypass) return x
-        val y = b0 * x + b1 * x1R + b2 * x2R - a1 * y1R - a2 * y2R
-        x2R = x1R; x1R = x; y2R = y1R; y1R = y
+        if (bypass) return if (x.isFinite()) x else 0.0
+        val safeX = if (x.isFinite()) x else 0.0
+        var y = b0 * safeX + b1 * x1R + b2 * x2R - a1 * y1R - a2 * y2R
+        if (!y.isFinite()) {
+            x1R = 0.0; x2R = 0.0; y1R = 0.0; y2R = 0.0
+            return 0.0
+        }
+        if (kotlin.math.abs(y) < 1e-24) y = 0.0
+        x2R = x1R; x1R = safeX; y2R = y1R; y1R = y
         return y
     }
 

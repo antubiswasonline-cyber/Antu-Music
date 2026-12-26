@@ -37,6 +37,7 @@ class LibVlcEngine(private val context: Context) {
 
     val id: AudioEngineId = AudioEngineId.LIBVLC_BACKEND
 
+    private val lock = Any()
     private var libVlc: LibVLC? = null
     private var mediaPlayer: MediaPlayer? = null
     private var activePfd: ParcelFileDescriptor? = null
@@ -45,6 +46,10 @@ class LibVlcEngine(private val context: Context) {
     private var activeUri: String? = null
     private var activeVolume: Float = 1.0f
     private var activeSpeed: Float = 1.0f
+    @Volatile
+    private var pendingStartSeekMs: Long = 0L
+    @Volatile
+    private var sessionGeneration: Long = 0L
 
     private var onCompleteListener: (() -> Unit)? = null
     private var onErrorListener: ((String) -> Unit)? = null
@@ -94,8 +99,16 @@ class LibVlcEngine(private val context: Context) {
         cachedVersion = runCatching { LibVLC.version() }.getOrNull()
         val mp = MediaPlayer(vlc)
         mp.setEventListener { event ->
+            val eventGen = sessionGeneration
+            if (!prepared && event.type != MediaPlayer.Event.EncounteredError) return@setEventListener
             when (event.type) {
                 MediaPlayer.Event.Playing -> {
+                    if (eventGen != sessionGeneration) return@setEventListener
+                    val deferredSeek = pendingStartSeekMs
+                    if (deferredSeek > 0L) {
+                        pendingStartSeekMs = 0L
+                        runCatching { mp.time = deferredSeek }
+                    }
                     val dur = runCatching { mp.length.coerceAtLeast(0L) }.getOrDefault(_engineState.value.durationMs)
                     _engineState.update {
                         it.copy(
@@ -178,11 +191,13 @@ class LibVlcEngine(private val context: Context) {
         volume: Float = 1.0f,
         speed: Float = 1.0f,
         startPositionMs: Long = 0L
-    ) {
+    ): Unit = synchronized(lock) {
+        sessionGeneration++
         closeActivePfd()
         activeUri = uriString
         activeVolume = volume.coerceIn(0f, 1f)
         activeSpeed = speed.coerceIn(0.5f, 2.0f)
+        pendingStartSeekMs = startPositionMs.coerceAtLeast(0L)
 
         emitStatus(EngineRuntimeStatus.INITIALIZING, "Opening stream in libVLC…", null)
 
@@ -195,19 +210,16 @@ class LibVlcEngine(private val context: Context) {
 
             mp.volume = (activeVolume * 100f).toInt().coerceIn(0, 100)
             mp.rate = activeSpeed
-            mp.play()
-            if (startPositionMs > 0L) {
-                mp.time = startPositionMs
-            }
-
             prepared = true
+            mp.play()
+
             _engineState.update {
                 it.copy(
                     runtimeStatus = EngineRuntimeStatus.ACTIVE,
                     isPrepared = true,
                     isPlaying = true,
                     isPaused = false,
-                    positionMs = startPositionMs,
+                    positionMs = startPositionMs.coerceAtLeast(0L),
                     currentUri = uriString,
                     lastError = null
                 )
@@ -218,6 +230,7 @@ class LibVlcEngine(private val context: Context) {
                 null
             )
         } catch (t: Throwable) {
+            pendingStartSeekMs = 0L
             closeActivePfd()
             prepared = false
             val msg = "libVLC failed to open: ${t.message ?: t::class.java.simpleName}"
@@ -291,7 +304,9 @@ class LibVlcEngine(private val context: Context) {
         play()
     }
 
-    fun stop() {
+    fun stop(): Unit = synchronized(lock) {
+        sessionGeneration++
+        pendingStartSeekMs = 0L
         prepared = false
         runCatching { mediaPlayer?.stop() }
         closeActivePfd()
@@ -307,11 +322,12 @@ class LibVlcEngine(private val context: Context) {
         onStatusChangedListener?.invoke(EngineRuntimeStatus.AVAILABLE, "libVLC stopped — ready", null)
     }
 
-    fun seekTo(ms: Long) {
+    fun seekTo(ms: Long): Unit = synchronized(lock) {
         val mp = mediaPlayer ?: return
         if (!prepared) return
         val dur = getDurationMs()
         val target = if (dur > 0L) ms.coerceIn(0L, dur) else ms.coerceAtLeast(0L)
+        pendingStartSeekMs = 0L
         runCatching {
             mp.time = target
             _engineState.update { it.copy(positionMs = target) }
@@ -337,7 +353,9 @@ class LibVlcEngine(private val context: Context) {
     fun isCurrentlyPlaying(): Boolean =
         runCatching { prepared && mediaPlayer?.isPlaying == true }.getOrDefault(false)
 
-    fun release() {
+    fun release(): Unit = synchronized(lock) {
+        sessionGeneration++
+        pendingStartSeekMs = 0L
         prepared = false
         runCatching {
             mediaPlayer?.stop()

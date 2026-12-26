@@ -236,10 +236,10 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
 
         val hasTrack = playbackState.currentTrack != null
         val bottomListPadding = when {
-            isExpanded && hasTrack -> 112.dp
-            isExpanded -> 32.dp
-            hasTrack -> 168.dp
-            else -> 104.dp
+            isExpanded && hasTrack -> 108.dp
+            isExpanded -> 28.dp
+            hasTrack -> 178.dp
+            else -> 112.dp
         }
 
         Scaffold(
@@ -250,7 +250,7 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                     hostState = snackbarHostState,
                     modifier = Modifier
                         .navigationBarsPadding()
-                        .padding(bottom = if (!isExpanded) (if (hasTrack) 144.dp else 82.dp) else 16.dp)
+                        .padding(bottom = if (!isExpanded) (if (hasTrack) 162.dp else 98.dp) else 16.dp)
                 )
             }
         ) { innerPadding ->
@@ -261,7 +261,7 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
             ) {
                 if (isExpanded && !showNowPlaying) {
                     NavigationRail(
-                        containerColor = MaterialTheme.colorScheme.background,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                         windowInsets = WindowInsets.navigationBars.only(
                             WindowInsetsSides.Start + WindowInsetsSides.Vertical
                         )
@@ -352,6 +352,8 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                             onRunEngineTest = viewModel::runEngineSelfTest,
                             onShareDiagnostics = viewModel::shareDiagnosticReport,
                             onPlayTestSignal = viewModel::playTestSignal,
+                            spectrumViewMode = settings.spectrumViewMode,
+                            onSpectrumViewModeChange = viewModel::setSpectrumViewMode,
                             gestureControlsEnabled = settings.gestureControlsEnabled,
                             bottomContentPadding = bottomListPadding
                         )
@@ -394,9 +396,7 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                         Column(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .navigationBarsPadding()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                .fillMaxWidth(),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             if (hasTrack) {
@@ -407,18 +407,19 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                                     onNext = viewModel.playback::skipNext,
                                     onPrevious = viewModel.playback::skipPrevious,
                                     gestureControlsEnabled = settings.gestureControlsEnabled,
-                                    modifier = Modifier.widthIn(max = 520.dp)
+                                    modifier = Modifier
+                                        .padding(
+                                            horizontal = 16.dp,
+                                            vertical = if (isExpanded) 12.dp else 8.dp
+                                        )
+                                        .widthIn(max = 560.dp)
                                 )
-                                if (!isExpanded) {
-                                    Spacer(Modifier.height(8.dp))
-                                }
                             }
                             if (!isExpanded) {
                                 FloatingPillNavigationDock(
                                     selectedTab = selectedTab,
                                     onSelectTab = viewModel::selectTab,
-                                    gestureControlsEnabled = settings.gestureControlsEnabled,
-                                    modifier = Modifier.widthIn(max = 460.dp)
+                                    gestureControlsEnabled = settings.gestureControlsEnabled
                                 )
                             }
                         }
@@ -460,6 +461,10 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                 onPlayQueueIndex = { idx -> viewModel.playTrackList(playbackState.queue, idx) },
                 onRemoveFromQueue = viewModel.playback::removeFromQueue,
                 onSetSleepTimer = viewModel.playback::setSleepTimer,
+                onRetryPlayback = viewModel.playback::retryLastTrack,
+                onDismissError = viewModel.playback::clearError,
+                spectrumViewMode = settings.spectrumViewMode,
+                onSpectrumViewModeChange = viewModel::setSpectrumViewMode,
                 gestureControlsEnabled = settings.gestureControlsEnabled
             )
         }
@@ -485,99 +490,117 @@ private fun FloatingPillNavigationDock(
     val density = LocalDensity.current
     val swipeThresholdPx = remember(density) { with(density) { 54.dp.toPx() } }
 
-    Surface(
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(64.dp)
-            .then(
-                if (gestureControlsEnabled) {
-                    Modifier.pointerInput(selectedTab, swipeThresholdPx) {
-                        var totalX = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = { totalX = 0f },
-                            onDragCancel = { totalX = 0f },
-                            onDragEnd = {
-                                val entries = AppTab.entries
-                                val cur = entries.indexOf(selectedTab)
-                                when {
-                                    totalX <= -swipeThresholdPx && cur < entries.lastIndex -> {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onSelectTab(entries[cur + 1])
-                                    }
-                                    totalX >= swipeThresholdPx && cur > 0 -> {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onSelectTab(entries[cur - 1])
-                                    }
-                                }
-                                totalX = 0f
-                            },
-                            onHorizontalDrag = { change, dragAmount ->
-                                totalX += dragAmount
-                                if (kotlin.math.abs(totalX) > 10f) change.consume()
-                            }
-                        )
-                    }
-                } else {
-                    Modifier
-                }
-            ),
-        shape = RoundedCornerShape(50),
-        color = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.96f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f)),
-        tonalElevation = 6.dp,
-        shadowElevation = 12.dp
+            .navigationBarsPadding()
+            .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Row(
+        Surface(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceEvenly
+                .fillMaxWidth()
+                .widthIn(max = 520.dp)
+                .then(
+                    if (gestureControlsEnabled) {
+                        Modifier.pointerInput(selectedTab, swipeThresholdPx) {
+                            var totalX = 0f
+                            detectHorizontalDragGestures(
+                                onDragStart = { totalX = 0f },
+                                onDragCancel = { totalX = 0f },
+                                onDragEnd = {
+                                    val entries = AppTab.entries
+                                    val cur = entries.indexOf(selectedTab)
+                                    when {
+                                        totalX <= -swipeThresholdPx && cur < entries.lastIndex -> {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onSelectTab(entries[cur + 1])
+                                        }
+                                        totalX >= swipeThresholdPx && cur > 0 -> {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onSelectTab(entries[cur - 1])
+                                        }
+                                    }
+                                    totalX = 0f
+                                },
+                                onHorizontalDrag = { change, dragAmount ->
+                                    totalX += dragAmount
+                                    if (kotlin.math.abs(totalX) > 10f) change.consume()
+                                }
+                            )
+                        }
+                    } else {
+                        Modifier
+                    }
+                ),
+            shape = RoundedCornerShape(34.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+            tonalElevation = 8.dp,
+            shadowElevation = 12.dp
         ) {
-            AppTab.entries.forEach { tab ->
-                val selected = selectedTab == tab
-                val pillColor by animateColorAsState(
-                    targetValue = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
-                    animationSpec = tween(durationMillis = 200),
-                    label = "dock_pill_${tab.name}"
-                )
-                val contentTint by animateColorAsState(
-                    targetValue = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    animationSpec = tween(durationMillis = 200),
-                    label = "dock_tint_${tab.name}"
-                )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(66.dp)
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                AppTab.entries.forEach { tab ->
+                    val selected = selectedTab == tab
+                    val indicatorColor by animateColorAsState(
+                        targetValue = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                        animationSpec = tween(durationMillis = 220),
+                        label = "dock_nav_indicator_${tab.name}"
+                    )
+                    val iconTint by animateColorAsState(
+                        targetValue = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                        animationSpec = tween(durationMillis = 200),
+                        label = "dock_nav_icon_${tab.name}"
+                    )
+                    val labelColor by animateColorAsState(
+                        targetValue = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                        animationSpec = tween(durationMillis = 200),
+                        label = "dock_nav_label_${tab.name}"
+                    )
 
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(50.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(pillColor)
-                        .clickable { onSelectTab(tab) }
-                        .testTag("nav_${tab.name.lowercase()}"),
-                    contentAlignment = Alignment.Center
-                ) {
                     Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(56.dp)
+                            .clip(RoundedCornerShape(24.dp))
+                            .clickable { onSelectTab(tab) }
+                            .testTag("nav_${tab.name.lowercase()}"),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
-                        Icon(
-                            imageVector = tabIcon(tab, selected),
-                            contentDescription = tab.label,
-                            tint = contentTint,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.height(1.dp))
+                        Box(
+                            modifier = Modifier
+                                .width(48.dp)
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(indicatorColor),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = tabIcon(tab, selected),
+                                contentDescription = tab.label,
+                                tint = iconTint,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                        Spacer(Modifier.height(2.dp))
                         Text(
                             text = tab.label,
                             style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 9.5.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                letterSpacing = 0.1.sp
+                                fontSize = 10.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                letterSpacing = 0.sp
                             ),
-                            color = contentTint,
+                            color = labelColor,
                             maxLines = 1,
-                            overflow = TextOverflow.Clip
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }

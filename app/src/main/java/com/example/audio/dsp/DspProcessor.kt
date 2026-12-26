@@ -26,6 +26,8 @@ data class SignalMeterReading(
  */
 class DspProcessor {
 
+    private val lock = Any()
+
     @Volatile
     private var settings: DspSettings = DspSettings()
 
@@ -52,31 +54,35 @@ class DspProcessor {
     private var totalClippedSamples = 0L
 
     fun configure(newSettings: DspSettings, newSampleRateHz: Int) {
-        val sr = newSampleRateHz.coerceAtLeast(8000).toDouble()
-        if (settings != newSettings || sampleRate != sr) {
-            settings = newSettings
-            sampleRate = sr
-            dirty = true
+        synchronized(lock) {
+            val sr = newSampleRateHz.coerceAtLeast(8000).toDouble()
+            if (settings != newSettings || sampleRate != sr) {
+                settings = newSettings
+                sampleRate = sr
+                dirty = true
+            }
         }
     }
 
     fun resetState() {
-        eqFilters.forEach { it.reset() }
-        hpf.reset()
-        lpf.reset()
-        bassBoostFilter.reset()
-        virtualizerAirFilter.reset()
-        crossfeedLpf.reset()
-        crossfeedDelayL.fill(0f)
-        crossfeedDelayR.fill(0f)
-        crossfeedDelayIdx = 0
-        virtDelayL.fill(0f)
-        virtDelayR.fill(0f)
-        virtDelayIdx = 0
-        totalClippedSamples = 0L
+        synchronized(lock) {
+            eqFilters.forEach { it.reset() }
+            hpf.reset()
+            lpf.reset()
+            bassBoostFilter.reset()
+            virtualizerAirFilter.reset()
+            crossfeedLpf.reset()
+            crossfeedDelayL.fill(0f)
+            crossfeedDelayR.fill(0f)
+            crossfeedDelayIdx = 0
+            virtDelayL.fill(0f)
+            virtDelayR.fill(0f)
+            virtDelayIdx = 0
+            totalClippedSamples = 0L
+        }
     }
 
-    private fun rebuildFiltersIfNeeded(s: DspSettings, sr: Double) {
+    private fun rebuildFiltersLocked(s: DspSettings, sr: Double) {
         if (!dirty) return
 
         val freqs = when (s.eqMode) {
@@ -92,25 +98,30 @@ class DspProcessor {
             EqMode.PARAMETRIC -> 1.0
         }
 
-        if (eqFilters.size != freqs.size) {
-            eqFilters = Array(freqs.size) { StereoBiquad() }
+        val targetFilters = if (eqFilters.size == freqs.size) {
+            eqFilters
+        } else {
+            Array(freqs.size) { StereoBiquad() }
         }
 
         if (s.eqMode == EqMode.PARAMETRIC) {
             s.parametricBands.forEachIndexed { idx, band ->
-                when (band.filterType) {
-                    FilterKind.PEAKING -> eqFilters[idx].setPeaking(sr, band.frequencyHz.toDouble(), band.gainDb.toDouble(), band.q.toDouble())
-                    FilterKind.LOW_SHELF -> eqFilters[idx].setLowShelf(sr, band.frequencyHz.toDouble(), band.gainDb.toDouble(), band.q.toDouble())
-                    FilterKind.HIGH_SHELF -> eqFilters[idx].setHighShelf(sr, band.frequencyHz.toDouble(), band.gainDb.toDouble(), band.q.toDouble())
+                if (idx < targetFilters.size) {
+                    when (band.filterType) {
+                        FilterKind.PEAKING -> targetFilters[idx].setPeaking(sr, band.frequencyHz.toDouble(), band.gainDb.toDouble(), band.q.toDouble())
+                        FilterKind.LOW_SHELF -> targetFilters[idx].setLowShelf(sr, band.frequencyHz.toDouble(), band.gainDb.toDouble(), band.q.toDouble())
+                        FilterKind.HIGH_SHELF -> targetFilters[idx].setHighShelf(sr, band.frequencyHz.toDouble(), band.gainDb.toDouble(), band.q.toDouble())
+                    }
                 }
             }
         } else {
             val gains = s.currentEqGains()
             freqs.forEachIndexed { idx, f ->
                 val g = gains.getOrElse(idx) { 0f }.toDouble()
-                eqFilters[idx].setPeaking(sr, f.toDouble(), g, qDefault)
+                targetFilters[idx].setPeaking(sr, f.toDouble(), g, qDefault)
             }
         }
+        eqFilters = targetFilters
 
         if (s.highPassEnabled) hpf.setHighPass(sr, s.highPassFreqHz.toDouble())
         if (s.lowPassEnabled) lpf.setLowPass(sr, s.lowPassFreqHz.toDouble())
@@ -157,11 +168,11 @@ class DspProcessor {
         frameCount: Int,
         trackReplayGainDb: Float,
         bitPerfectBypass: Boolean
-    ): SignalMeterReading {
+    ): SignalMeterReading = synchronized(lock) {
         val s = settings
         val sr = sampleRate
         val active = !bitPerfectBypass && s.enabled
-        if (active) rebuildFiltersIfNeeded(s, sr)
+        if (active) rebuildFiltersLocked(s, sr)
 
         val bassHeadroomDb = if (active && s.bassBoostEnabled && s.bassBoostDb > 0.05f) {
             -s.bassBoostDb.coerceIn(0f, 12f) * 0.25f

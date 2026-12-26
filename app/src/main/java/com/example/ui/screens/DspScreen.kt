@@ -88,12 +88,12 @@ fun DspScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 12.dp, bottom = 8.dp),
+                .padding(top = 16.dp, bottom = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("DSP Studio", style = MaterialTheme.typography.headlineSmall)
+                Text("DSP Studio", style = MaterialTheme.typography.headlineLarge)
                 Text(
                     "64-bit RBJ biquad filters · Float32 signal chain",
                     style = MaterialTheme.typography.bodySmall,
@@ -124,11 +124,11 @@ fun DspScreen(
         // Pinned Signal Chain Preview
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
             tonalElevation = 1.dp
         ) {
-            Column(modifier = Modifier.padding(10.dp)) {
+            Column(modifier = Modifier.padding(14.dp)) {
                 Text("SIGNAL CHAIN", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(4.dp))
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

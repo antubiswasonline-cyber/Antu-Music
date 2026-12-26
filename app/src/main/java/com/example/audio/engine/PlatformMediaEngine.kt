@@ -43,6 +43,7 @@ class PlatformMediaEngine(
 ) {
     val id: AudioEngineId = AudioEngineId.PLATFORM_MEDIA
 
+    private val lock = Any()
     private var player: MediaPlayer? = null
     private var prepared = false
     private var isPaused = false
@@ -50,6 +51,8 @@ class PlatformMediaEngine(
     private var activeVolume: Float = 1.0f
     private var activeSpeed: Float = 1.0f
     private var activeDevice: AudioDeviceInfo? = null
+    @Volatile
+    private var playerGeneration: Long = 0L
 
     private var onCompleteListener: (() -> Unit)? = null
     private var onErrorListener: ((String) -> Unit)? = null
@@ -77,8 +80,9 @@ class PlatformMediaEngine(
         preferredDevice: AudioDeviceInfo? = null,
         volume: Float = 1.0f,
         speed: Float = 1.0f
-    ) {
+    ) = synchronized(lock) {
         releaseInternal(resetStatus = false)
+        val gen = ++playerGeneration
         activeUri = uriString
         activeDevice = preferredDevice
         activeVolume = volume.coerceIn(0f, 1f)
@@ -113,6 +117,7 @@ class PlatformMediaEngine(
             }
             mp.setVolume(activeVolume, activeVolume)
             mp.setOnCompletionListener {
+                if (gen != playerGeneration) return@setOnCompletionListener
                 isPaused = false
                 _engineState.update {
                     it.copy(
@@ -130,6 +135,7 @@ class PlatformMediaEngine(
                 onCompleteListener?.invoke()
             }
             mp.setOnErrorListener { _, what, extra ->
+                if (gen != playerGeneration) return@setOnErrorListener true
                 val msg = describeMediaError(what, extra)
                 markError(msg)
                 onErrorListener?.invoke(msg)
@@ -182,7 +188,7 @@ class PlatformMediaEngine(
         play()
     }
 
-    fun play() {
+    fun play(): Unit = synchronized(lock) {
         val mp = player
         if (!prepared || mp == null) {
             val uri = activeUri ?: return
@@ -217,7 +223,7 @@ class PlatformMediaEngine(
         }
     }
 
-    fun pause() {
+    fun pause(): Unit = synchronized(lock) {
         val mp = player ?: return
         if (!prepared) return
         runCatching {
@@ -246,12 +252,13 @@ class PlatformMediaEngine(
         }
     }
 
-    fun resume() {
+    fun resume(): Unit = synchronized(lock) {
         if (!prepared || player == null) return
         play()
     }
 
-    fun stop() {
+    fun stop(): Unit = synchronized(lock) {
+        playerGeneration++
         val mp = player
         if (mp != null && prepared) {
             runCatching {
@@ -278,7 +285,7 @@ class PlatformMediaEngine(
         )
     }
 
-    fun seekTo(ms: Long) {
+    fun seekTo(ms: Long): Unit = synchronized(lock) {
         val mp = player ?: return
         if (!prepared) return
         val dur = getDurationMs()
@@ -325,11 +332,12 @@ class PlatformMediaEngine(
     fun isCurrentlyPlaying(): Boolean =
         runCatching { prepared && player?.isPlaying == true }.getOrDefault(false)
 
-    fun release() {
+    fun release() = synchronized(lock) {
         releaseInternal(resetStatus = true)
     }
 
     private fun releaseInternal(resetStatus: Boolean) {
+        playerGeneration++
         prepared = false
         isPaused = false
         runCatching {

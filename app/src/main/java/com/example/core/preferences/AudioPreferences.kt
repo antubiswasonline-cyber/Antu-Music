@@ -37,7 +37,7 @@ enum class AccentPalette(val label: String) {
 data class UserSettings(
     val darkTheme: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val dynamicColor: Boolean = false,
+    val dynamicColor: Boolean = true,
     val accentPalette: AccentPalette = AccentPalette.CRIMSON_RED,
     val bitPerfectMode: Boolean = false,
     val preferredEngine: AudioEngineId = AudioEngineId.AUTO,
@@ -52,7 +52,8 @@ data class UserSettings(
     val developerMode: Boolean = false,
     val preferredOutputDeviceId: Int = -1, // -1 = System Default
     val showSpectrumOnNowPlaying: Boolean = true,
-    val visualizerStyle: Int = 0, // 0 = Art, 1 = Spectrum, 2 = Waveform
+    val visualizerStyle: Int = 0, // 0 = Art, 1 = GL FFT, 2 = Waveform, 3 = Radial
+    val spectrumViewMode: Int = 0, // 0 = Bars, 1 = Waterfall, 2 = Peak Meter
     val dsp: DspSettings = DspSettings(),
     val outputDspProfiles: Map<OutputRouteType, String> = emptyMap(),
     val autoSwitchOutputProfile: Boolean = true,
@@ -80,6 +81,7 @@ class AudioPreferences(private val context: Context) {
         val OUTPUT_DEVICE_ID = intPreferencesKey("output_device_id")
         val SHOW_SPECTRUM = booleanPreferencesKey("show_spectrum")
         val VISUALIZER_STYLE = intPreferencesKey("visualizer_style")
+        val SPECTRUM_VIEW_MODE = intPreferencesKey("spectrum_view_mode")
 
         // DSP
         val DSP_ENABLED = booleanPreferencesKey("dsp_enabled")
@@ -113,7 +115,7 @@ class AudioPreferences(private val context: Context) {
         UserSettings(
             darkTheme = p[Keys.DARK_THEME] ?: true,
             themeMode = enumOrDefault(p[Keys.THEME_MODE], ThemeMode.SYSTEM),
-            dynamicColor = p[Keys.DYNAMIC_COLOR] ?: false,
+            dynamicColor = p[Keys.DYNAMIC_COLOR] ?: true,
             accentPalette = enumOrDefault(p[Keys.ACCENT_PALETTE], AccentPalette.CRIMSON_RED),
             bitPerfectMode = p[Keys.BIT_PERFECT] ?: false,
             preferredEngine = enumOrDefault(p[Keys.PREFERRED_ENGINE], AudioEngineId.AUTO),
@@ -129,6 +131,7 @@ class AudioPreferences(private val context: Context) {
             preferredOutputDeviceId = p[Keys.OUTPUT_DEVICE_ID] ?: -1,
             showSpectrumOnNowPlaying = p[Keys.SHOW_SPECTRUM] ?: true,
             visualizerStyle = p[Keys.VISUALIZER_STYLE] ?: 0,
+            spectrumViewMode = p[Keys.SPECTRUM_VIEW_MODE] ?: 0,
             dsp = DspSettings(
                 enabled = p[Keys.DSP_ENABLED] ?: false,
                 eqEnabled = p[Keys.EQ_ENABLED] ?: true,
@@ -179,6 +182,7 @@ class AudioPreferences(private val context: Context) {
     suspend fun updateDeveloperMode(enabled: Boolean) = context.dataStore.edit { it[Keys.DEV_MODE] = enabled }
     suspend fun updateOutputDevice(id: Int) = context.dataStore.edit { it[Keys.OUTPUT_DEVICE_ID] = id }
     suspend fun updateVisualizerStyle(style: Int) = context.dataStore.edit { it[Keys.VISUALIZER_STYLE] = style }
+    suspend fun updateSpectrumViewMode(mode: Int) = context.dataStore.edit { it[Keys.SPECTRUM_VIEW_MODE] = mode.coerceIn(0, 2) }
 
     suspend fun saveDsp(dsp: DspSettings) = context.dataStore.edit { p ->
         p[Keys.DSP_ENABLED] = dsp.enabled

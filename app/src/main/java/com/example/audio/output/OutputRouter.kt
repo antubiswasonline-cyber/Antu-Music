@@ -22,7 +22,14 @@ class OutputRouter(context: Context) {
     private val _devices = MutableStateFlow<List<OutputDeviceInfo>>(emptyList())
     val devices: StateFlow<List<OutputDeviceInfo>> = _devices.asStateFlow()
 
-    private val _rawDevices = mutableMapOf<Int, AudioDeviceInfo>()
+    @Volatile
+    private var _rawDevices: Map<Int, AudioDeviceInfo> = emptyMap()
+
+    @Volatile
+    private var onDevicesChangedListener: ((List<OutputDeviceInfo>) -> Unit)? = null
+
+    @Volatile
+    private var isReleased = false
 
     private val callback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
@@ -39,14 +46,21 @@ class OutputRouter(context: Context) {
         audioManager?.registerAudioDeviceCallback(callback, null)
     }
 
+    fun setOnDevicesChangedListener(listener: ((List<OutputDeviceInfo>) -> Unit)?) {
+        onDevicesChangedListener = listener
+    }
+
     fun refreshDevices() {
+        if (isReleased) return
         val list = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS).orEmpty()
-        _rawDevices.clear()
+        val nextRaw = LinkedHashMap<Int, AudioDeviceInfo>(list.size)
         val mapped = list.filter { it.isSink }.map { info ->
-            _rawDevices[info.id] = info
+            nextRaw[info.id] = info
             info.toDomain()
         }
+        _rawDevices = nextRaw
         _devices.value = mapped
+        onDevicesChangedListener?.invoke(mapped)
     }
 
     fun getRawDevice(deviceId: Int): AudioDeviceInfo? {
@@ -80,7 +94,11 @@ class OutputRouter(context: Context) {
     }
 
     fun release() {
+        if (isReleased) return
+        isReleased = true
+        onDevicesChangedListener = null
         runCatching { audioManager?.unregisterAudioDeviceCallback(callback) }
+        _rawDevices = emptyMap()
     }
 
     private fun AudioDeviceInfo.toDomain(): OutputDeviceInfo {

@@ -116,13 +116,18 @@ class DsdDecoder : AudioDecoder {
         stream?.close()
         val ctx = contextRef ?: return
         val uri = trackUri ?: return
-        val input = BufferedInputStream(ctx.contentResolver.openInputStream(uri), 65536)
+        val raw = ctx.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Unable to open DSD stream for $uri")
+        val input = BufferedInputStream(raw, 65536)
 
         val bytesPerChTarget = (targetPcmFrame * decimationFactor) / 8L
+        val actualPcmFrame: Long
         val skipBytes = if (isDsf) {
             val blockIdx = bytesPerChTarget / blockSizePerChannel
+            actualPcmFrame = (blockIdx * blockSizePerChannel * 8L) / decimationFactor
             dataOffset + blockIdx * blockSizePerChannel * channels
         } else {
+            actualPcmFrame = (bytesPerChTarget * 8L) / decimationFactor
             dataOffset + bytesPerChTarget * channels
         }
 
@@ -139,7 +144,7 @@ class DsdDecoder : AudioDecoder {
         dsfBytesValidInBlock = 0
         dffPos = 0
         dffLen = 0
-        pcmFramesRead = targetPcmFrame
+        pcmFramesRead = actualPcmFrame
     }
 
     override fun readFrames(outStereo: FloatArray, maxFrames: Int): Int {
@@ -285,6 +290,7 @@ class DsdDecoder : AudioDecoder {
             val sampleRate = readLeU32(fmt, 28).toInt()
             val bitsPerSample = readLeU32(fmt, 32).toInt()
             val blockSize = readLeU32(fmt, 44).toInt().coerceAtLeast(1)
+            if (channels !in 1..8 || sampleRate <= 0) return null
             val dataHdr = ByteArray(12)
             if (!readExact(input, dataHdr, 12)) return null
             if (String(dataHdr, 0, 4, Charsets.US_ASCII) != "data") return null
@@ -311,7 +317,7 @@ class DsdDecoder : AudioDecoder {
             var channels = 2
             val hdr = ByteArray(12)
 
-            while (pos < 2_000_000L) {
+            while (pos < 16_000_000L) {
                 if (!readExact(input, hdr, 12)) break
                 val id = String(hdr, 0, 4, Charsets.US_ASCII)
                 val size = readBeU64(hdr, 4)

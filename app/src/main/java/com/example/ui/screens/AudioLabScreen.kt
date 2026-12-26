@@ -45,6 +45,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -79,9 +80,10 @@ import com.example.ui.components.CompatibilityBadge
 import com.example.ui.components.DbMeterBar
 import com.example.ui.components.EngineRuntimeBadge
 import com.example.ui.components.FormatBadge
-import com.example.ui.components.LiveSpectrumCanvas
 import com.example.ui.components.LiveWaveformCanvas
 import com.example.ui.components.formatSampleRate
+import com.example.ui.components.gl.OpenGlSpectrumView
+import com.example.ui.components.gl.SpectrumViewMode
 import com.example.ui.theme.SignalCyan
 import com.example.ui.theme.SignalEmerald
 
@@ -115,10 +117,14 @@ fun AudioLabScreen(
     onRunEngineTest: (AudioEngineId) -> Unit,
     onShareDiagnostics: () -> Unit,
     onPlayTestSignal: (ReferenceTestSignal) -> Unit,
+    spectrumViewMode: Int = 0,
+    onSpectrumViewModeChange: (Int) -> Unit = {},
     gestureControlsEnabled: Boolean = true,
     bottomContentPadding: androidx.compose.ui.unit.Dp = 16.dp
 ) {
     var activeSection by remember { mutableStateOf(LabSection.ENGINES) }
+    var labFps by remember { mutableIntStateOf(60) }
+    val selectedSpectrumMode = remember(spectrumViewMode) { SpectrumViewMode.fromId(spectrumViewMode) }
     val chipRowState = rememberLazyListState()
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -169,12 +175,12 @@ fun AudioLabScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .then(labSwipeModifier)
-                .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 8.dp),
+                .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
                 "Audio Lab",
-                style = MaterialTheme.typography.headlineSmall,
+                style = MaterialTheme.typography.headlineLarge,
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
@@ -190,31 +196,82 @@ fun AudioLabScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(22.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 3.dp
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            tonalElevation = 2.dp
         ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        "LIVE SIGNAL MONITOR",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "LIVE SIGNAL MONITOR",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                        ) {
+                            Text(
+                                text = "$labFps FPS",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    .testTag("lab_gl_fps")
+                            )
+                        }
+                    }
                     BitPerfectBadge(playbackState.telemetry.bitPerfectReport.status)
                 }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(58.dp),
+                        .height(74.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    LiveSpectrumCanvas(spectrum, modifier = Modifier.weight(1f).fillMaxSize())
-                    LiveWaveformCanvas(waveform, modifier = Modifier.weight(1f).fillMaxSize())
+                    OpenGlSpectrumView(
+                        spectrum = spectrum,
+                        mode = selectedSpectrumMode,
+                        peakLeftDb = playbackState.telemetry.peakLeftDb,
+                        peakRightDb = playbackState.telemetry.peakRightDb,
+                        rmsLeftDb = playbackState.telemetry.rmsLeftDb,
+                        rmsRightDb = playbackState.telemetry.rmsRightDb,
+                        backgroundColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        onFpsUpdated = { fps -> labFps = fps },
+                        modifier = Modifier
+                            .weight(1.3f)
+                            .fillMaxSize()
+                            .testTag("lab_gl_spectrum")
+                    )
+                    LiveWaveformCanvas(waveform, modifier = Modifier.weight(0.7f).fillMaxSize())
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SpectrumViewMode.entries.forEach { entry ->
+                        FilterChip(
+                            selected = entry == selectedSpectrumMode,
+                            onClick = { onSpectrumViewModeChange(entry.id) },
+                            label = { Text(entry.shortLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                            shape = RoundedCornerShape(50),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                                selectedLabelColor = MaterialTheme.colorScheme.primary
+                            ),
+                            border = null,
+                            modifier = Modifier.testTag("lab_gl_mode_${entry.name.lowercase()}")
+                        )
+                    }
                 }
                 DbMeterBar("L", playbackState.telemetry.peakLeftDb, playbackState.telemetry.rmsLeftDb)
                 DbMeterBar("R", playbackState.telemetry.peakRightDb, playbackState.telemetry.rmsRightDb)

@@ -35,7 +35,7 @@ class AudioTrackEngine(
     override fun configureOutput(config: EngineOutputConfig): EngineCapabilities {
         release()
 
-        val sr = config.sampleRateHz.coerceIn(8000, 384000)
+        val requestedSr = config.sampleRateHz.coerceIn(8000, 384000)
         val chMask = AudioFormat.CHANNEL_OUT_STEREO
 
         val targetEncoding = pickEncoding(config.preferredBitDepth, config.sourceBitDepth)
@@ -44,51 +44,62 @@ class AudioTrackEngine(
             AudioFormat.ENCODING_PCM_FLOAT,
             AudioFormat.ENCODING_PCM_16BIT
         ).distinct()
+        val ratesToTry = buildList {
+            add(requestedSr)
+            if (requestedSr > 192000) add(192000)
+            if (requestedSr > 96000) add(96000)
+            if (requestedSr != 48000) add(48000)
+            if (requestedSr != 44100) add(44100)
+        }.distinct()
 
         var created: AudioTrack? = null
         var chosenEnc = AudioFormat.ENCODING_PCM_16BIT
+        var chosenSr = requestedSr
         var bufFrames = 0
 
-        for (enc in encodingsToTry) {
-            val minBytes = AudioTrack.getMinBufferSize(sr, chMask, enc)
-            if (minBytes <= 0) continue
-            val multiplier = if (forceLowLatency || config.lowLatency) 2 else 4
-            val bufferBytes = max(minBytes * multiplier, 4096)
+        outer@ for (sr in ratesToTry) {
+            for (enc in encodingsToTry) {
+                val minBytes = AudioTrack.getMinBufferSize(sr, chMask, enc)
+                if (minBytes <= 0) continue
+                val multiplier = if (forceLowLatency || config.lowLatency) 2 else 4
+                val bufferBytes = max(minBytes * multiplier, 4096)
 
-            val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build()
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
 
-            val fmt = AudioFormat.Builder()
-                .setSampleRate(sr)
-                .setChannelMask(chMask)
-                .setEncoding(enc)
-                .build()
+                val fmt = AudioFormat.Builder()
+                    .setSampleRate(sr)
+                    .setChannelMask(chMask)
+                    .setEncoding(enc)
+                    .build()
 
-            val builder = AudioTrack.Builder()
-                .setAudioAttributes(attrs)
-                .setAudioFormat(fmt)
-                .setBufferSizeInBytes(bufferBytes)
-                .setTransferMode(AudioTrack.MODE_STREAM)
+                val builder = AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(bufferBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (forceLowLatency || config.lowLatency)) {
-                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (forceLowLatency || config.lowLatency)) {
+                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                }
 
-            val candidate = runCatching { builder.build() }.getOrNull()
-            if (candidate != null && candidate.state == AudioTrack.STATE_INITIALIZED) {
-                created = candidate
-                chosenEnc = enc
-                val bps = bytesPerSample(enc)
-                bufFrames = bufferBytes / (bps * 2)
-                break
-            } else {
-                candidate?.release()
+                val candidate = runCatching { builder.build() }.getOrNull()
+                if (candidate != null && candidate.state == AudioTrack.STATE_INITIALIZED) {
+                    created = candidate
+                    chosenEnc = enc
+                    chosenSr = sr
+                    val bps = bytesPerSample(enc)
+                    bufFrames = bufferBytes / (bps * 2)
+                    break@outer
+                } else {
+                    candidate?.release()
+                }
             }
         }
 
-        val finalTrack = created ?: throw IllegalStateException("AudioTrack failed to initialize at ${sr}Hz")
+        val finalTrack = created ?: throw IllegalStateException("AudioTrack failed to initialize at ${requestedSr}Hz")
         config.preferredDevice?.let { dev ->
             runCatching { finalTrack.setPreferredDevice(dev) }
         }
@@ -97,15 +108,15 @@ class AudioTrackEngine(
         track = finalTrack
         activeEncoding = chosenEnc
         activeEncodingLabel = encodingLabel(chosenEnc)
-        activeSampleRate = sr
+        activeSampleRate = chosenSr
         activeBufferFrames = bufFrames
 
-        val latencyMs = ((bufFrames.toDouble() / sr) * 1000.0).toInt()
+        val latencyMs = ((bufFrames.toDouble() / chosenSr) * 1000.0).toInt()
         return EngineCapabilities(
             id = id,
             actualEncodingLabel = activeEncodingLabel,
             bufferFrames = bufFrames,
-            sampleRateHz = sr,
+            sampleRateHz = chosenSr,
             latencyEstimateMs = latencyMs
         )
     }
@@ -150,44 +161,51 @@ class AudioTrackEngine(
         if (frameCount <= 0) return 0
         val sampleCount = frameCount * 2
 
-        val written = when (activeEncoding) {
+        val rawResult = when (activeEncoding) {
             AudioFormat.ENCODING_PCM_FLOAT -> {
-                t.write(buffer, 0, sampleCount, AudioTrack.WRITE_BLOCKING) / 2
+                val res = t.write(buffer, 0, sampleCount, AudioTrack.WRITE_BLOCKING)
+                if (res < 0) res else res / 2
             }
             AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
                 val byteCount = sampleCount * 3
                 if (pcm24Scratch.size < byteCount) pcm24Scratch = ByteArray(byteCount)
                 var bi = 0
                 for (i in 0 until sampleCount) {
-                    val v = (buffer[i].coerceIn(-1f, 1f) * 8388607f).toInt()
+                    val s = buffer[i]
+                    val v = ((if (s.isFinite()) s.coerceIn(-1f, 1f) else 0f) * 8388607f).toInt()
                     pcm24Scratch[bi++] = (v and 0xFF).toByte()
                     pcm24Scratch[bi++] = ((v ushr 8) and 0xFF).toByte()
                     pcm24Scratch[bi++] = ((v ushr 16) and 0xFF).toByte()
                 }
-                t.write(pcm24Scratch, 0, byteCount, AudioTrack.WRITE_BLOCKING) / 6
+                val res = t.write(pcm24Scratch, 0, byteCount, AudioTrack.WRITE_BLOCKING)
+                if (res < 0) res else res / 6
             }
             AudioFormat.ENCODING_PCM_32BIT -> {
                 val byteCount = sampleCount * 4
                 if (pcm32Scratch.size < byteCount) pcm32Scratch = ByteArray(byteCount)
                 var bi = 0
                 for (i in 0 until sampleCount) {
-                    val v = (buffer[i].coerceIn(-1f, 1f).toDouble() * 2147483647.0).toInt()
+                    val s = buffer[i]
+                    val v = ((if (s.isFinite()) s.coerceIn(-1f, 1f) else 0f).toDouble() * 2147483647.0).toInt()
                     pcm32Scratch[bi++] = (v and 0xFF).toByte()
                     pcm32Scratch[bi++] = ((v ushr 8) and 0xFF).toByte()
                     pcm32Scratch[bi++] = ((v ushr 16) and 0xFF).toByte()
                     pcm32Scratch[bi++] = ((v ushr 24) and 0xFF).toByte()
                 }
-                t.write(pcm32Scratch, 0, byteCount, AudioTrack.WRITE_BLOCKING) / 8
+                val res = t.write(pcm32Scratch, 0, byteCount, AudioTrack.WRITE_BLOCKING)
+                if (res < 0) res else res / 8
             }
             else -> {
                 if (pcm16Scratch.size < sampleCount) pcm16Scratch = ShortArray(sampleCount)
                 for (i in 0 until sampleCount) {
-                    pcm16Scratch[i] = (buffer[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                    val s = buffer[i]
+                    pcm16Scratch[i] = ((if (s.isFinite()) s.coerceIn(-1f, 1f) else 0f) * 32767f).toInt().toShort()
                 }
-                t.write(pcm16Scratch, 0, sampleCount, AudioTrack.WRITE_BLOCKING) / 2
+                val res = t.write(pcm16Scratch, 0, sampleCount, AudioTrack.WRITE_BLOCKING)
+                if (res < 0) res else res / 2
             }
         }
-        return max(0, written)
+        return rawResult
     }
 
     override fun getUnderrunCount(): Int =

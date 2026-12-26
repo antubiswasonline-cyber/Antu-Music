@@ -1,14 +1,11 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -32,30 +29,27 @@ import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Usb
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
-import androidx.compose.runtime.remember
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -77,9 +71,7 @@ import com.example.ui.components.FormatBadge
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.formatSampleRate
 import com.example.ui.theme.SignalCyan
-import com.example.ui.theme.SignalEmerald
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     settings: UserSettings,
@@ -107,23 +99,25 @@ fun HomeScreen(
         ?: outputDevices.firstOrNull { it.type == OutputRouteType.WIRED }
         ?: outputDevices.firstOrNull()
     val hasUsbDac = usbDevices.any { it.isAudioClass } || outputDevices.any { it.type == OutputRouteType.USB_DAC }
+    val featuredTrack = playbackState.currentTrack ?: recentlyPlayed.firstOrNull() ?: favorites.firstOrNull() ?: allTracks.firstOrNull()
+    val recentSource = remember(recentlyPlayed, favorites, allTracks) {
+        (recentlyPlayed + favorites + allTracks).distinctBy { it.id }.take(10)
+    }
+
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val swipeThresholdPx = remember(density) { with(density) { 64.dp.toPx() } }
+    val cs = MaterialTheme.colorScheme
 
-    BoxWithConstraints(
+    LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(cs.background),
+        contentPadding = PaddingValues(top = 12.dp, bottom = bottomContentPadding),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
-        val isCompactHeight = maxHeight < 620.dp
-        val heroHeight = if (isCompactHeight) 146.dp else 174.dp
-        val heroPad = if (isCompactHeight) 16.dp else 22.dp
-
-        Column(modifier = Modifier.fillMaxSize()) {
-            Spacer(Modifier.height(if (isCompactHeight) 8.dp else 14.dp))
-
-            // Open Editorial Header with live animated A+wave logo & bilingual brand wordmark
+        // 1. Clean Header (Logo + Wordmark + Info Shortcut)
+        item {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -131,408 +125,340 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    AnimatedAntuLogo(
-                        size = if (isCompactHeight) 38.dp else 42.dp,
-                        isPlaying = playbackState.isPlaying
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    AnimatedAntuLogo(size = 42.dp, isPlaying = playbackState.isPlaying)
                     Spacer(Modifier.width(12.dp))
-                    Column {
-                        AntuMusicWordmark(
-                            style = MaterialTheme.typography.headlineSmall.copy(
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = (-0.5).sp
-                            )
+                    AntuMusicWordmark(
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = (-0.5).sp
                         )
-                        Text(
-                            text = if (hasUsbDac) "USB DAC Connected" else "Hi-Res · ${formatSampleRate(nativeMixerRateHz)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                FilledTonalIconButton(
+                    onClick = onOpenAudioInfo,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = cs.surfaceContainerHigh,
+                        contentColor = cs.onSurface
+                    )
+                ) {
+                    Icon(Icons.Rounded.Info, contentDescription = "Audio signal info", modifier = Modifier.size(20.dp))
+                }
+            }
+        }
+
+        // 2. Full-Width Hero Featured / Scan Card
+        item {
+            val heroSwipe = if (settings.gestureControlsEnabled) {
+                Modifier
+                    .pointerInput(swipeThresholdPx, onOpenLibrary, onOpenAudioLab) {
+                        var totalX = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = { totalX = 0f },
+                            onDragCancel = { totalX = 0f },
+                            onDragEnd = {
+                                when {
+                                    totalX <= -swipeThresholdPx -> {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onOpenLibrary()
+                                    }
+                                    totalX >= swipeThresholdPx -> {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onOpenAudioLab()
+                                    }
+                                }
+                                totalX = 0f
+                            },
+                            onHorizontalDrag = { change, dragAmount ->
+                                totalX += dragAmount
+                                if (kotlin.math.abs(totalX) > 12f) change.consume()
+                            }
                         )
                     }
-                }
-                FormatBadge(
-                    text = if (hasUsbDac) "USB DAC" else formatSampleRate(nativeMixerRateHz),
-                    accent = if (hasUsbDac) SignalCyan else MaterialTheme.colorScheme.primary
-                )
-            }
+                    .pointerInput(allTracks, onPlayTrack, onScanStorage) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (allTracks.isNotEmpty()) onPlayTrack(allTracks, 0) else onScanStorage()
+                            }
+                        )
+                    }
+            } else Modifier
 
-            Spacer(Modifier.height(if (isCompactHeight) 10.dp else 14.dp))
-
-            // Minimal Typographic Editorial Hero Card (swipe L→Library, R→Audio Lab, double-tap→Play/Scan)
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .height(heroHeight)
-                    .clip(RoundedCornerShape(26.dp))
-                    .then(
-                        if (settings.gestureControlsEnabled) {
-                            Modifier
-                                .pointerInput(swipeThresholdPx, onOpenLibrary, onOpenAudioLab) {
-                                    var totalX = 0f
-                                    detectHorizontalDragGestures(
-                                        onDragStart = { totalX = 0f },
-                                        onDragCancel = { totalX = 0f },
-                                        onDragEnd = {
-                                            when {
-                                                totalX <= -swipeThresholdPx -> {
-                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    onOpenLibrary()
-                                                }
-                                                totalX >= swipeThresholdPx -> {
-                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    onOpenAudioLab()
-                                                }
-                                            }
-                                            totalX = 0f
-                                        },
-                                        onHorizontalDrag = { change, dragAmount ->
-                                            totalX += dragAmount
-                                            if (kotlin.math.abs(totalX) > 12f) change.consume()
-                                        }
-                                    )
-                                }
-                                .pointerInput(allTracks, onPlayTrack, onScanStorage) {
-                                    detectTapGestures(
-                                        onDoubleTap = {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            if (allTracks.isNotEmpty()) onPlayTrack(allTracks, 0) else onScanStorage()
-                                        }
-                                    )
-                                }
-                        } else {
-                            Modifier
+                    .padding(horizontal = 16.dp)
+                    .clip(RoundedCornerShape(28.dp))
+                    .then(heroSwipe)
+                    .clickable {
+                        when {
+                            featuredTrack != null && allTracks.isNotEmpty() -> {
+                                val idx = allTracks.indexOfFirst { it.id == featuredTrack.id }.coerceAtLeast(0)
+                                onPlayTrack(allTracks, idx)
+                            }
+                            else -> onScanStorage()
                         }
-                    ),
-                shape = RoundedCornerShape(26.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                    }
+                    .testTag("home_scan_button"),
+                shape = RoundedCornerShape(28.dp),
+                color = cs.primaryContainer,
+                tonalElevation = 3.dp
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
+                        .fillMaxWidth()
                         .background(
                             Brush.linearGradient(
-                                colors = listOf(
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                                    Color.Transparent,
-                                    Color.Transparent
+                                listOf(
+                                    lerp(cs.primaryContainer, cs.primary, 0.24f),
+                                    cs.surfaceContainerHigh
                                 )
                             )
                         )
+                        .padding(20.dp)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(heroPad),
-                        verticalArrangement = Arrangement.SpaceBetween
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "HI-FIDELITY LISTENING",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                letterSpacing = 1.6.sp,
-                                fontWeight = FontWeight.SemiBold
-                            ),
-                            color = MaterialTheme.colorScheme.primary
-                        )
-
-                        Column(verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 4.dp else 6.dp)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
-                                text = "Feel Every Detail.",
-                                style = (if (isCompactHeight) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineMedium).copy(
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                text = if (playbackState.isPlaying) "NOW PLAYING" else if (featuredTrack != null) "RESUME LISTENING" else "HI-RES AUDIO ENGINE",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.primary
                             )
                             Text(
-                                text = "FLAC · WAV · APE · WV · DSD · DSP",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                text = featuredTrack?.title ?: "Antu Hi-Res Player",
+                                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                                color = cs.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Spacer(Modifier.height(4.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Button(
-                                    onClick = {
-                                        if (allTracks.isNotEmpty()) onPlayTrack(allTracks, 0)
-                                        else onScanStorage()
-                                    },
-                                    shape = RoundedCornerShape(50),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = MaterialTheme.colorScheme.primary,
-                                        contentColor = MaterialTheme.colorScheme.onPrimary
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
-                                    modifier = Modifier
-                                        .height(48.dp)
-                                        .testTag("home_scan_button")
-                                ) {
-                                    Icon(
-                                        imageVector = if (allTracks.isNotEmpty()) Icons.Rounded.PlayArrow else Icons.Rounded.Refresh,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(if (allTracks.isNotEmpty()) "Play All" else "Scan Music", maxLines = 1)
-                                }
-                                OutlinedButton(
-                                    onClick = onImportFolder,
-                                    shape = RoundedCornerShape(50),
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                                    modifier = Modifier
-                                        .height(48.dp)
-                                        .testTag("home_import_folder_button")
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.CreateNewFolder,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.size(17.dp)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Add Folder", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
-                                }
+                            Text(
+                                text = featuredTrack?.let { "${it.artist} · ${it.formatShort}" }
+                                    ?: "Tap to scan local FLAC, WAV, Opus & DSD files",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = cs.primary,
+                            modifier = Modifier.size(52.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (allTracks.isNotEmpty()) Icons.Rounded.PlayArrow else Icons.Rounded.Refresh,
+                                    contentDescription = if (allTracks.isNotEmpty()) "Play featured" else "Scan music",
+                                    tint = cs.onPrimary,
+                                    modifier = Modifier.size(28.dp)
+                                )
                             }
                         }
                     }
                 }
             }
+        }
 
-            Spacer(Modifier.height(if (isCompactHeight) 8.dp else 12.dp))
-
-            // Quiet Outlined Quick Action Pills
+        // 3. Three-Column Library & Output Stats Row
+        item {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                QuickEditorialPill(Icons.Rounded.AudioFile, "Open File", Modifier.weight(1f), onImportFile)
-                QuickEditorialPill(Icons.Rounded.Refresh, "Rescan", Modifier.weight(1f), onScanStorage)
-                QuickEditorialPill(Icons.Rounded.GraphicEq, "Audio Lab", Modifier.weight(1f), onOpenAudioLab)
+                HomeStatCard("TRACKS", "${allTracks.size}", "$losslessCount Lossless", onOpenLibrary, Modifier.weight(1f))
+                HomeStatCard("HI-RES", "$hiResCount", "24-bit+ Masters", onOpenLibrary, Modifier.weight(1f))
+                HomeStatCard(
+                    if (hasUsbDac) "USB DAC" else "OUTPUT",
+                    formatSampleRate(nativeMixerRateHz),
+                    activeOut?.productName?.take(12) ?: "Speaker",
+                    onOpenAudioInfo,
+                    Modifier.weight(1f).testTag("home_signal_path_card")
+                )
             }
+        }
 
-            Spacer(Modifier.height(8.dp))
-
-            // Spacious Internal Scroll Canvas
-            LazyColumn(
+        // 4. Quick Action Grid
+        item {
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(top = 10.dp, bottom = bottomContentPadding),
-                verticalArrangement = Arrangement.spacedBy(24.dp)
+                    .padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Jump Back In — borderless editorial artwork shelf
-                if (recentlyPlayed.isNotEmpty()) {
-                    item {
-                        SectionHeader(
-                            title = "Jump Back In",
-                            actionLabel = "See All",
-                            onAction = onOpenLibrary,
-                            modifier = Modifier.padding(horizontal = 20.dp)
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 20.dp),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp)
-                        ) {
-                            items(recentlyPlayed.take(10), key = { it.id }) { track ->
-                                EditorialShelfTile(track = track) {
-                                    val idx = recentlyPlayed.indexOf(track).coerceAtLeast(0)
-                                    onPlayTrack(recentlyPlayed, idx)
-                                }
-                            }
-                        }
-                    }
-                }
+                HomeActionTile(Icons.Rounded.CreateNewFolder, "Import Folder", onImportFolder, Modifier.weight(1f).testTag("home_import_folder_button"))
+                HomeActionTile(Icons.Rounded.AudioFile, "Open File", onImportFile, Modifier.weight(1f))
+                HomeActionTile(Icons.Rounded.Science, "Audio Lab", onOpenAudioLab, Modifier.weight(1f))
+            }
+        }
 
-                // Favorites — borderless editorial artwork shelf
-                if (favorites.isNotEmpty()) {
-                    item {
-                        SectionHeader(
-                            title = "Favorites",
-                            modifier = Modifier.padding(horizontal = 20.dp)
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 20.dp),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp)
-                        ) {
-                            items(favorites.take(10), key = { "fav_${it.id}" }) { track ->
-                                EditorialShelfTile(track = track) {
-                                    val idx = favorites.indexOf(track).coerceAtLeast(0)
-                                    onPlayTrack(favorites, idx)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Unified Editorial Library Snapshot Strip (hairline dividers instead of 4 heavy boxes)
-                item {
-                    Column(modifier = Modifier.padding(horizontal = 20.dp)) {
-                        SectionHeader(title = "Library", actionLabel = "Browse", onAction = onOpenLibrary)
-                        Spacer(Modifier.height(10.dp))
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            StatColumn("TRACKS", "${allTracks.size}", MaterialTheme.colorScheme.onBackground, Modifier.weight(1f))
-                            VerticalDivider(modifier = Modifier.height(32.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
-                            StatColumn("LOSSLESS", "$losslessCount", SignalEmerald, Modifier.weight(1f))
-                            VerticalDivider(modifier = Modifier.height(32.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
-                            StatColumn("HI-RES", "$hiResCount", SignalCyan, Modifier.weight(1f))
-                            VerticalDivider(modifier = Modifier.height(32.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
-                            StatColumn("LOVED", "${favorites.size}", MaterialTheme.colorScheme.primary, Modifier.weight(1f))
-                        }
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
-                    }
-                }
-
-                // Minimalist Signal Path Section
-                item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp)
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                            .then(
-                                if (settings.gestureControlsEnabled) {
-                                    Modifier.pointerInput(swipeThresholdPx, onOpenAudioInfo) {
-                                        var totalX = 0f
-                                        detectHorizontalDragGestures(
-                                            onDragStart = { totalX = 0f },
-                                            onDragCancel = { totalX = 0f },
-                                            onDragEnd = {
-                                                if (totalX >= swipeThresholdPx * 0.85f) {
-                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    onOpenAudioInfo()
-                                                }
-                                                totalX = 0f
-                                            },
-                                            onHorizontalDrag = { _, dragAmount ->
-                                                totalX += dragAmount
-                                            }
-                                        )
-                                    }
-                                } else {
-                                    Modifier
-                                }
-                            )
-                            .clickable(onClick = onOpenAudioInfo)
-                            .padding(18.dp)
-                            .testTag("home_signal_path_card")
+        // 5. Recently Played / Collection Carousel
+        if (recentSource.isNotEmpty()) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SectionHeader(
+                        title = if (recentlyPlayed.isNotEmpty()) "Recently Played" else "Your Collection",
+                        subtitle = "Tap any artwork to start listening",
+                        actionLabel = "Library",
+                        onAction = onOpenLibrary,
+                        modifier = Modifier.padding(horizontal = 20.dp)
+                    )
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = if (hasUsbDac) Icons.Rounded.Usb else Icons.Rounded.Headphones,
-                                    contentDescription = "Active output",
-                                    tint = if (hasUsbDac) SignalCyan else MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Spacer(Modifier.width(10.dp))
-                                Text("Signal Path", style = MaterialTheme.typography.titleMedium)
-                            }
-                            IconButton(onClick = onOpenAudioInfo) {
-                                Icon(
-                                    Icons.Rounded.Info,
-                                    contentDescription = "Open full audio diagnostics",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-
-                        BitPerfectBadge(playbackState.telemetry.bitPerfectReport.status)
-                        Spacer(Modifier.height(14.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            PipelineMetric("ENGINE", playbackState.telemetry.activeEngine.shortName, Modifier.weight(1f))
-                            PipelineMetric("DECODER", playbackState.telemetry.activeDecoder.shortName, Modifier.weight(1f))
-                            PipelineMetric("OUTPUT", activeOut?.productName?.take(14) ?: "Speaker", Modifier.weight(1f))
-                        }
-                        Spacer(Modifier.height(12.dp))
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            text = "Mixer ${formatSampleRate(nativeMixerRateHz)} · " +
-                                if (settings.bitPerfectMode) "Bit-Perfect locked"
-                                else if (settings.dsp.hasActiveProcessing) "DSP active (${settings.dsp.activePresetName})"
-                                else "DSP bypassed",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                // Editorial Hairline Sound Check Rows
-                item {
-                    Column(modifier = Modifier.padding(horizontal = 20.dp)) {
-                        SectionHeader(
-                            title = "Sound Check",
-                            subtitle = "Reference PCM tones for engine & DAC verification",
-                            actionLabel = "All Lab",
-                            onAction = onOpenAudioLab
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        val deckSignals = ReferenceSignals.ALL.take(3)
-                        deckSignals.forEachIndexed { idx, sig ->
-                            Row(
+                        items(recentSource, key = { it.id }) { track ->
+                            Surface(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable { onPlayTestSignal(sig) }
-                                    .padding(vertical = 12.dp, horizontal = 4.dp)
-                                    .testTag("home_signal_${sig.id}"),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .width(136.dp)
+                                    .clip(RoundedCornerShape(22.dp))
+                                    .clickable {
+                                        val idx = recentSource.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+                                        onPlayTrack(recentSource, idx)
+                                    },
+                                shape = RoundedCornerShape(22.dp),
+                                color = cs.surfaceContainerLow
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f), CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.PlayArrow,
-                                        contentDescription = "Play test signal",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    AlbumArtImage(
+                                        artworkPath = track.artworkPath,
+                                        contentDescription = track.title,
+                                        size = 116.dp,
+                                        cornerRadius = 16.dp
                                     )
-                                }
-                                Spacer(Modifier.width(14.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(sig.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Spacer(Modifier.height(8.dp))
                                     Text(
-                                        sig.subtitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        text = track.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = cs.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${track.artist} · ${track.formatShort}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cs.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                Spacer(Modifier.width(8.dp))
-                                FormatBadge("${sig.bitDepth}/${sig.sampleRateHz / 1000}k", accent = SignalCyan)
                             }
-                            if (idx < deckSignals.lastIndex) {
-                                HorizontalDivider(
-                                    modifier = Modifier.padding(start = 58.dp),
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                                )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Active Signal Path Status Card
+        item {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .clickable(onClick = onOpenAudioInfo),
+                shape = RoundedCornerShape(24.dp),
+                color = cs.surfaceContainerLow,
+                tonalElevation = 1.dp
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (hasUsbDac) Icons.Rounded.Usb else Icons.Rounded.Headphones,
+                                contentDescription = null,
+                                tint = cs.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text("SIGNAL PATH STATUS", style = MaterialTheme.typography.labelMedium, color = cs.primary)
+                        }
+                        BitPerfectBadge(playbackState.telemetry.bitPerfectReport.status)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SignalStatChip("ENGINE", playbackState.telemetry.activeEngine.shortName, Modifier.weight(1f))
+                        SignalStatChip("DECODER", playbackState.telemetry.activeDecoder.shortName, Modifier.weight(1f))
+                        SignalStatChip(
+                            "DSP",
+                            if (settings.bitPerfectMode) "Bypass" else if (settings.dsp.hasActiveProcessing) "Active" else "Flat",
+                            Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
+        // 7. Reference Test Signals
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader(
+                    title = "Reference Signals",
+                    subtitle = "Built-in tones to verify DAC & headphones",
+                    actionLabel = "Audio Lab",
+                    onAction = onOpenAudioLab,
+                    modifier = Modifier.padding(horizontal = 20.dp)
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ReferenceSignals.ALL.take(4).forEach { sig ->
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(20.dp))
+                                .clickable { onPlayTestSignal(sig) }
+                                .testTag("home_signal_${sig.id}"),
+                            shape = RoundedCornerShape(20.dp),
+                            color = cs.surfaceContainerLow
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .background(cs.primaryContainer, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.GraphicEq,
+                                        contentDescription = "Play ${sig.title}",
+                                        tint = cs.onPrimaryContainer,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(sig.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(sig.subtitle, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                FormatBadge("${sig.bitDepth}/${sig.sampleRateHz / 1000}k", accent = SignalCyan)
                             }
                         }
                     }
@@ -543,106 +469,71 @@ fun HomeScreen(
 }
 
 @Composable
-private fun QuickEditorialPill(
-    icon: ImageVector,
+private fun HomeStatCard(
     label: String,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
+    value: String,
+    sub: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Surface(
         modifier = modifier
-            .height(48.dp)
-            .clip(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(22.dp))
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(50),
-        color = Color.Transparent,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            Text(value, style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold), color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+            Text(sub, style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun HomeActionTile(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .height(52.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
-            Icon(
-                icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(Modifier.width(6.dp))
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(17.dp))
+            Spacer(Modifier.width(5.dp))
             Text(
-                label,
-                style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
 }
 
 @Composable
-private fun EditorialShelfTile(
-    track: AudioTrackItem,
-    onClick: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .width(148.dp)
-            .clip(RoundedCornerShape(18.dp))
-            .clickable(onClick = onClick)
-            .padding(bottom = 4.dp)
-    ) {
-        AlbumArtImage(
-            artworkPath = track.artworkPath,
-            contentDescription = track.title,
-            size = 148.dp,
-            cornerRadius = 18.dp
-        )
-        Spacer(Modifier.height(10.dp))
-        Text(
-            text = track.title,
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onBackground,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-        Text(
-            text = "${track.artist} · ${track.formatShort}",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-@Composable
-private fun PipelineMetric(label: String, value: String, modifier: Modifier = Modifier) {
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-}
-
-@Composable
-private fun StatColumn(label: String, value: String, accent: Color, modifier: Modifier = Modifier) {
-    Column(
+private fun SignalStatChip(label: String, value: String, modifier: Modifier = Modifier) {
+    Surface(
         modifier = modifier,
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh
     ) {
-        Text(
-            text = value,
-            style = MaterialTheme.typography.headlineSmall.copy(
-                color = accent,
-                fontWeight = FontWeight.Bold
-            )
-        )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1
-        )
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Text(label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(value, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }

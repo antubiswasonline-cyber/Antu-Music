@@ -55,16 +55,21 @@ import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -98,10 +103,11 @@ import com.example.ui.components.DbMeterBar
 import com.example.ui.components.FormatBadge
 import com.example.ui.components.InteractiveWaveformSeekbar
 import com.example.ui.components.LiveRadialVisualizerCanvas
-import com.example.ui.components.LiveSpectrumCanvas
 import com.example.ui.components.LiveWaveformCanvas
 import com.example.ui.components.formatDuration
 import com.example.ui.components.formatSampleRate
+import com.example.ui.components.gl.OpenGlSpectrumAnalyzerPanel
+import com.example.ui.components.gl.SpectrumViewMode
 import com.example.ui.theme.SignalCyan
 import com.example.ui.theme.SignalEmerald
 import kotlinx.coroutines.delay
@@ -133,6 +139,10 @@ fun NowPlayingScreen(
     onPlayQueueIndex: (Int) -> Unit,
     onRemoveFromQueue: (Int) -> Unit,
     onSetSleepTimer: (Int?) -> Unit,
+    onRetryPlayback: () -> Unit = {},
+    onDismissError: () -> Unit = {},
+    spectrumViewMode: Int = 0,
+    onSpectrumViewModeChange: (Int) -> Unit = {},
     gestureControlsEnabled: Boolean = true
 ) {
     BackHandler(onBack = onClose)
@@ -184,8 +194,10 @@ fun NowPlayingScreen(
         label = "np_play_morph"
     )
 
-    val ambientGlow = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-    val bgBase = MaterialTheme.colorScheme.background
+    val cs = MaterialTheme.colorScheme
+    val topAmbient = cs.primaryContainer.copy(alpha = 0.55f)
+    val midAmbient = cs.tertiaryContainer.copy(alpha = 0.24f)
+    val bgBase = cs.background
 
     BoxWithConstraints(
         modifier = Modifier
@@ -199,7 +211,7 @@ fun NowPlayingScreen(
             .background(bgBase)
             .background(
                 Brush.verticalGradient(
-                    colors = listOf(ambientGlow, Color.Transparent, Color.Transparent)
+                    colors = listOf(topAmbient, midAmbient, Color.Transparent, Color.Transparent)
                 )
             )
             // Block any unhandled taps, drags, or scrolls on empty areas from leaking through
@@ -219,9 +231,9 @@ fun NowPlayingScreen(
     ) {
         val isCompact = maxHeight < 710.dp
         val isVeryCompact = maxHeight < 620.dp
-        val gapLg = if (isVeryCompact) 6.dp else if (isCompact) 10.dp else 14.dp
-        val gapSm = if (isVeryCompact) 2.dp else if (isCompact) 5.dp else 8.dp
-        val playDiameter = if (isVeryCompact) 60.dp else if (isCompact) 68.dp else 76.dp
+        val gapLg = if (isVeryCompact) 6.dp else if (isCompact) 9.dp else 12.dp
+        val gapSm = if (isVeryCompact) 2.dp else if (isCompact) 4.dp else 7.dp
+        val playSize = if (isVeryCompact) 64.dp else if (isCompact) 72.dp else 80.dp
         val skipIconSize = if (isCompact) 30.dp else 34.dp
         val maxStageWidth = maxWidth
 
@@ -279,12 +291,18 @@ fun NowPlayingScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onClose, modifier = Modifier.testTag("np_close_btn")) {
+                FilledTonalIconButton(
+                    onClick = onClose,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = cs.surface.copy(alpha = 0.55f),
+                        contentColor = cs.onSurface
+                    ),
+                    modifier = Modifier.testTag("np_close_btn")
+                ) {
                     Icon(
                         Icons.Rounded.KeyboardArrowDown,
                         contentDescription = "Close Now Playing",
-                        tint = MaterialTheme.colorScheme.onBackground,
-                        modifier = Modifier.size(if (isCompact) 26.dp else 30.dp)
+                        modifier = Modifier.size(if (isCompact) 24.dp else 28.dp)
                     )
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -296,16 +314,22 @@ fun NowPlayingScreen(
                     Text(
                         text = "${state.telemetry.activeEngine.shortName} · ${state.telemetry.activeDecoder.shortName}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = cs.onSurfaceVariant,
                         maxLines = 1
                     )
                 }
-                IconButton(onClick = onOpenAudioInfo, modifier = Modifier.testTag("np_info_btn")) {
+                FilledTonalIconButton(
+                    onClick = onOpenAudioInfo,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = cs.surface.copy(alpha = 0.55f),
+                        contentColor = cs.onSurface
+                    ),
+                    modifier = Modifier.testTag("np_info_btn")
+                ) {
                     Icon(
                         Icons.Rounded.Info,
                         contentDescription = "Audio signal info",
-                        tint = MaterialTheme.colorScheme.onBackground,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(21.dp)
                     )
                 }
             }
@@ -419,36 +443,21 @@ fun NowPlayingScreen(
                             }
                         }
                         1 -> {
-                            Surface(
+                            OpenGlSpectrumAnalyzerPanel(
+                                spectrum = spectrum,
+                                mode = SpectrumViewMode.fromId(spectrumViewMode),
+                                onModeChange = { onSpectrumViewModeChange(it.id) },
+                                peakLeftDb = state.telemetry.peakLeftDb,
+                                peakRightDb = state.telemetry.peakRightDb,
+                                rmsLeftDb = state.telemetry.rmsLeftDb,
+                                rmsRightDb = state.telemetry.rmsRightDb,
+                                sampleRateHz = state.telemetry.sourceSampleRateHz,
+                                compact = isCompact,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .fillMaxHeight()
-                                    .widthIn(max = 560.dp),
-                                shape = RoundedCornerShape(26.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
-                            ) {
-                                Column(modifier = Modifier.padding(if (isCompact) 14.dp else 18.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            "FFT SPECTRUM",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        Text(
-                                            formatSampleRate(state.telemetry.sourceSampleRateHz),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                    Spacer(Modifier.height(10.dp))
-                                    LiveSpectrumCanvas(magnitudes = spectrum, modifier = Modifier.fillMaxSize())
-                                }
-                            }
+                                    .widthIn(max = 560.dp)
+                            )
                         }
                         2 -> {
                             Surface(
@@ -456,9 +465,9 @@ fun NowPlayingScreen(
                                     .fillMaxWidth()
                                     .fillMaxHeight()
                                     .widthIn(max = 560.dp),
-                                shape = RoundedCornerShape(26.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                                shape = RoundedCornerShape(30.dp),
+                                color = cs.surfaceContainerLow,
+                                tonalElevation = 2.dp
                             ) {
                                 Column(modifier = Modifier.padding(if (isCompact) 14.dp else 18.dp)) {
                                     Row(
@@ -469,12 +478,12 @@ fun NowPlayingScreen(
                                         Text(
                                             "PCM OSCILLOSCOPE",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            color = cs.onSurfaceVariant
                                         )
                                         Text(
                                             "${state.telemetry.bufferFrames}f · ${state.telemetry.latencyEstimateMs} ms",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
+                                            color = cs.primary
                                         )
                                     }
                                     Spacer(Modifier.height(10.dp))
@@ -488,9 +497,9 @@ fun NowPlayingScreen(
                                     .fillMaxWidth()
                                     .fillMaxHeight()
                                     .widthIn(max = 560.dp),
-                                shape = RoundedCornerShape(26.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                                shape = RoundedCornerShape(30.dp),
+                                color = cs.surfaceContainerLow,
+                                tonalElevation = 2.dp
                             ) {
                                 Column(modifier = Modifier.padding(if (isCompact) 14.dp else 18.dp)) {
                                     Row(
@@ -567,7 +576,151 @@ fun NowPlayingScreen(
 
             Spacer(Modifier.height(gapLg))
 
-            // Minimal Editorial Segmented Switcher (Art | FFT | Wave | Radial) with swipe cycling
+            // Clean Editorial Track Title + Artist + Favorite
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = track.title,
+                        style = (if (isCompact) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineMedium)
+                            .copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${track.artist} · ${track.album}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (!track.isTestSignal) {
+                    FilledTonalIconButton(
+                        onClick = onToggleFavorite,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = if (track.isFavorite) cs.primaryContainer else cs.surfaceContainerHigh,
+                            contentColor = if (track.isFavorite) cs.onPrimaryContainer else cs.onSurfaceVariant
+                        ),
+                        modifier = Modifier.testTag("np_favorite_btn")
+                    ) {
+                        Icon(
+                            imageVector = if (track.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                            contentDescription = "Favorite",
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(gapSm))
+
+            // Ultra-Clean Inline Audio Format Chips + Hairline Stereo L/R Meters (tap for AudioInfoSheet)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(onClick = onOpenAudioInfo)
+                    .padding(vertical = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FormatBadge(
+                            track.qualityBadge,
+                            accent = if (track.isDsd) SignalCyan else if (track.isLossless) SignalEmerald else cs.onSurface
+                        )
+                        if (state.telemetry.sourceSampleRateHz > 0) {
+                            Text(
+                                text = if (state.telemetry.resamplerActive && state.telemetry.outputSampleRateHz > 0 && state.telemetry.outputSampleRateHz != state.telemetry.sourceSampleRateHz) {
+                                    "${formatSampleRate(state.telemetry.sourceSampleRateHz)}→${formatSampleRate(state.telemetry.outputSampleRateHz)}"
+                                } else {
+                                    state.telemetry.outputBitDepthLabel
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    BitPerfectBadge(state.telemetry.bitPerfectReport.status)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    DbMeterBar("L", state.telemetry.peakLeftDb, state.telemetry.rmsLeftDb, modifier = Modifier.weight(1f))
+                    DbMeterBar("R", state.telemetry.peakRightDb, state.telemetry.rmsRightDb, modifier = Modifier.weight(1f))
+                }
+            }
+
+            // Inline error & recovery banner when playback fails (corrupt file, focus loss, disconnected DAC)
+            state.lastError?.let { errMsg ->
+                Spacer(Modifier.height(gapSm))
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("np_error_banner"),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = "Playback error",
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = errMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = onRetryPlayback,
+                            modifier = Modifier.testTag("np_retry_btn")
+                        ) {
+                            Text("Retry", color = MaterialTheme.colorScheme.onErrorContainer)
+                        }
+                        IconButton(
+                            onClick = onDismissError,
+                            modifier = Modifier.testTag("np_dismiss_error_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Dismiss error",
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(gapLg))
+
+            // Visualizer Mode Switcher (Art | FFT | Wave | Radial) with swipe cycling
             Surface(
                 modifier = Modifier.then(
                     if (gestureControlsEnabled) {
@@ -601,8 +754,7 @@ fun NowPlayingScreen(
                     }
                 ),
                 shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                color = cs.surfaceContainerHigh
             ) {
                 Row(
                     modifier = Modifier.padding(4.dp),
@@ -614,7 +766,7 @@ fun NowPlayingScreen(
                             modifier = Modifier
                                 .height(48.dp)
                                 .clip(RoundedCornerShape(50))
-                                .background(if (selected) MaterialTheme.colorScheme.onBackground else Color.Transparent)
+                                .background(if (selected) cs.primaryContainer else Color.Transparent)
                                 .clickable { onVisualizerStyleChange(idx) }
                                 .padding(horizontal = 14.dp)
                                 .testTag("np_viz_mode_$idx"),
@@ -623,9 +775,9 @@ fun NowPlayingScreen(
                             Text(
                                 text = label,
                                 style = MaterialTheme.typography.labelLarge.copy(
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                                 ),
-                                color = if (selected) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = if (selected) cs.onPrimaryContainer else cs.onSurfaceVariant,
                                 maxLines = 1
                             )
                         }
@@ -633,81 +785,7 @@ fun NowPlayingScreen(
                 }
             }
 
-            Spacer(Modifier.height(gapLg))
-
-            // Clean Editorial Track Title + Artist + Favorite
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = track.title,
-                        style = (if (isCompact) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineMedium)
-                            .copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.onBackground,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${track.artist} · ${track.album}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                if (!track.isTestSignal) {
-                    IconButton(onClick = onToggleFavorite, modifier = Modifier.testTag("np_favorite_btn")) {
-                        Icon(
-                            imageVector = if (track.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                            contentDescription = "Favorite",
-                            tint = if (track.isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                }
-            }
-
             Spacer(Modifier.height(gapSm))
-
-            // Slim Single-Strip Editorial Audio Telemetry (tap for full AudioInfoSheet)
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .clickable(onClick = onOpenAudioInfo),
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = if (isCompact) 8.dp else 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FormatBadge(
-                            track.qualityBadge,
-                            accent = if (track.isDsd) SignalCyan else if (track.isLossless) SignalEmerald else MaterialTheme.colorScheme.onSurface
-                        )
-                        BitPerfectBadge(state.telemetry.bitPerfectReport.status)
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        DbMeterBar("L", state.telemetry.peakLeftDb, state.telemetry.rmsLeftDb, modifier = Modifier.weight(1f))
-                        DbMeterBar("R", state.telemetry.peakRightDb, state.telemetry.rmsRightDb, modifier = Modifier.weight(1f))
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(gapLg))
 
             // Interactive Waveform Seekbar
             InteractiveWaveformSeekbar(
@@ -732,81 +810,108 @@ fun NowPlayingScreen(
                 Text(
                     formatDuration(if (isDragging) (dragFraction * state.durationMs).toLong() else state.positionMs),
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = cs.onSurfaceVariant
                 )
                 Text(
                     formatDuration(state.durationMs),
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = cs.onSurfaceVariant
                 )
             }
 
             Spacer(Modifier.height(gapSm))
 
-            // Editorial Transport Controls Row
+            // Classic Transport Controls Row with Round/Squircle Play/Pause
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onToggleShuffle, modifier = Modifier.testTag("np_shuffle_btn")) {
+                IconButton(
+                    onClick = onToggleShuffle,
+                    modifier = Modifier.testTag("np_shuffle_btn")
+                ) {
                     Icon(
                         Icons.Rounded.Shuffle,
                         contentDescription = "Shuffle",
-                        tint = if (state.shuffleEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                        tint = if (state.shuffleEnabled) cs.primary else cs.onSurfaceVariant
                     )
                 }
-                IconButton(onClick = onPrevious, modifier = Modifier.testTag("np_prev_btn")) {
+                IconButton(
+                    onClick = onPrevious,
+                    modifier = Modifier
+                        .size(if (isCompact) 48.dp else 54.dp)
+                        .testTag("np_prev_btn")
+                ) {
                     Icon(
                         Icons.Rounded.SkipPrevious,
                         contentDescription = "Previous",
-                        tint = MaterialTheme.colorScheme.onBackground,
+                        tint = cs.onBackground,
                         modifier = Modifier.size(skipIconSize)
                     )
                 }
                 Box(
                     modifier = Modifier
-                        .size(playDiameter)
+                        .size(playSize)
                         .clip(RoundedCornerShape(playCorner))
-                        .background(MaterialTheme.colorScheme.primary)
+                        .background(cs.primary)
                         .clickable(onClick = onTogglePlayPause)
                         .testTag("np_play_pause_btn"),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = if (state.isPlaying) "Pause" else "Play",
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(if (isCompact) 34.dp else 40.dp)
-                    )
+                    if (state.isPreparing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(if (isCompact) 26.dp else 30.dp),
+                            strokeWidth = 3.dp,
+                            color = cs.onPrimary
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (state.isPlaying) "Pause" else "Play",
+                            tint = cs.onPrimary,
+                            modifier = Modifier.size(if (isCompact) 34.dp else 40.dp)
+                        )
+                    }
                 }
-                IconButton(onClick = onNext, modifier = Modifier.testTag("np_next_btn")) {
+                IconButton(
+                    onClick = onNext,
+                    modifier = Modifier
+                        .size(if (isCompact) 48.dp else 54.dp)
+                        .testTag("np_next_btn")
+                ) {
                     Icon(
                         Icons.Rounded.SkipNext,
                         contentDescription = "Next",
-                        tint = MaterialTheme.colorScheme.onBackground,
+                        tint = cs.onBackground,
                         modifier = Modifier.size(skipIconSize)
                     )
                 }
-                IconButton(onClick = onCycleRepeat, modifier = Modifier.testTag("np_repeat_btn")) {
+                IconButton(
+                    onClick = onCycleRepeat,
+                    modifier = Modifier.testTag("np_repeat_btn")
+                ) {
                     Icon(
                         imageVector = if (state.repeatMode == RepeatMode.ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
                         contentDescription = "Repeat mode",
-                        tint = if (state.repeatMode != RepeatMode.OFF) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                        tint = if (state.repeatMode != RepeatMode.OFF) cs.primary else cs.onSurfaceVariant
                     )
                 }
             }
 
-            // Quiet Minimal Volume Slider (48dp touch height)
-            if (!isVeryCompact) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+            Spacer(Modifier.height(gapSm))
+
+            // Bottom Utility Row: Volume Slider + Queue Button Pill
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (!isVeryCompact) {
                     Icon(
                         Icons.Rounded.VolumeUp,
                         contentDescription = "Software volume",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = cs.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
                     )
                     Slider(
@@ -814,80 +919,77 @@ fun NowPlayingScreen(
                         onValueChange = onVolumeChange,
                         enabled = !bitPerfectMode,
                         colors = SliderDefaults.colors(
-                            thumbColor = MaterialTheme.colorScheme.onBackground,
-                            activeTrackColor = MaterialTheme.colorScheme.primary,
-                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                            thumbColor = cs.primary,
+                            activeTrackColor = cs.primary,
+                            inactiveTrackColor = cs.surfaceContainerHighest
                         ),
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
-                            .padding(horizontal = 8.dp)
                     )
                     Text(
                         if (bitPerfectMode) "UNITY" else "${(state.volume * 100).toInt()}%",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (bitPerfectMode) SignalEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (bitPerfectMode) SignalEmerald else cs.onSurfaceVariant
                     )
+                } else {
+                    Spacer(Modifier.weight(1f))
                 }
-            }
-
-            // Single Minimal Queue Pill (tap or swipe up to open queue)
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .clip(RoundedCornerShape(50))
-                    .then(
-                        if (gestureControlsEnabled) {
-                            Modifier.pointerInput(dismissThresholdPx) {
-                                var totalY = 0f
-                                detectVerticalDragGestures(
-                                    onDragStart = { totalY = 0f },
-                                    onDragCancel = { totalY = 0f },
-                                    onDragEnd = {
-                                        if (totalY <= -dismissThresholdPx * 0.36f) {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            showQueueSheet = true
+                Surface(
+                    modifier = Modifier
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(50))
+                        .then(
+                            if (gestureControlsEnabled) {
+                                Modifier.pointerInput(dismissThresholdPx) {
+                                    var totalY = 0f
+                                    detectVerticalDragGestures(
+                                        onDragStart = { totalY = 0f },
+                                        onDragCancel = { totalY = 0f },
+                                        onDragEnd = {
+                                            if (totalY <= -dismissThresholdPx * 0.36f) {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                showQueueSheet = true
+                                            }
+                                            totalY = 0f
+                                        },
+                                        onVerticalDrag = { _, dragAmount ->
+                                            totalY += dragAmount
                                         }
-                                        totalY = 0f
-                                    },
-                                    onVerticalDrag = { _, dragAmount ->
-                                        totalY += dragAmount
-                                    }
-                                )
+                                    )
+                                }
+                            } else {
+                                Modifier
                             }
-                        } else {
-                            Modifier
-                        }
-                    )
-                    .clickable { showQueueSheet = true }
-                    .testTag("np_queue_btn"),
-                shape = RoundedCornerShape(50),
-                color = Color.Transparent,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
+                        )
+                        .clickable { showQueueSheet = true }
+                        .testTag("np_queue_btn"),
+                    shape = RoundedCornerShape(50),
+                    color = cs.surfaceContainerHigh
                 ) {
-                    Icon(
-                        Icons.Rounded.QueueMusic,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = if (state.queue.isNotEmpty() && state.currentIndex >= 0) {
-                            "Queue (${state.currentIndex + 1}/${state.queue.size})"
-                        } else {
-                            "Queue"
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            Icons.Rounded.QueueMusic,
+                            contentDescription = null,
+                            tint = cs.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (state.queue.isNotEmpty() && state.currentIndex >= 0) {
+                                "Queue (${state.currentIndex + 1}/${state.queue.size})"
+                            } else {
+                                "Queue"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            color = cs.onSurface,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }

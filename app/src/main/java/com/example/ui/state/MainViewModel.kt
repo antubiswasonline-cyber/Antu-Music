@@ -32,12 +32,16 @@ import com.example.core.model.SortOrder
 import com.example.core.model.UsbDacDeviceInfo
 import com.example.core.preferences.UserSettings
 import com.example.core.registry.AudioRegistry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -122,9 +126,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _bannerMessage = MutableStateFlow<String?>(null)
     val bannerMessage: StateFlow<String?> = _bannerMessage.asStateFlow()
 
+    @OptIn(FlowPreview::class)
     val filteredTracks: StateFlow<List<AudioTrackItem>> = combine(
         allTracks,
-        _searchQuery,
+        _searchQuery.debounce(120L),
         _sortOrder
     ) { tracks, q, sort ->
         val trimmed = q.trim().lowercase()
@@ -144,7 +149,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             SortOrder.SAMPLE_RATE -> matched.sortedByDescending { it.sampleRateHz }
             SortOrder.DURATION -> matched.sortedByDescending { it.durationMs }
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     fun selectTab(tab: AppTab) {
         _selectedTab.value = tab
@@ -376,6 +383,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _bannerMessage.value = "Auto-applied \"$presetName\" for ${route.label}"
     }
     fun setVisualizerStyle(style: Int) = viewModelScope.launch { prefs.updateVisualizerStyle(style) }
+    fun setSpectrumViewMode(mode: Int) = viewModelScope.launch { prefs.updateSpectrumViewMode(mode) }
 
     fun updateDsp(transform: (DspSettings) -> DspSettings) {
         viewModelScope.launch {
