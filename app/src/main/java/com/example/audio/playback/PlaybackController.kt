@@ -459,11 +459,31 @@ class PlaybackController(
     }
 
     fun setVolume(vol: Float) {
+        val prev = _state.value.volume
         val v = if (settings.bitPerfectMode) 1.0f else vol.coerceIn(0f, 1f)
         val effective = if (isDucked) v * 0.25f else v
         applyOutputVolume(effective)
         _state.update { it.copy(volume = v) }
-        refreshBitPerfectReport()
+        // Only recompute bit-perfect audit when crossing the unity-gain boundary (keeps slider scrubbing jank-free)
+        if ((prev >= 0.999f) != (v >= 0.999f)) {
+            refreshBitPerfectReport()
+        }
+    }
+
+    fun updateTrackFavorite(trackId: Long, isFavorite: Boolean) {
+        _state.update { st ->
+            val updatedCurrent = if (st.currentTrack?.id == trackId) {
+                st.currentTrack.copy(isFavorite = isFavorite)
+            } else {
+                st.currentTrack
+            }
+            val updatedQueue = if (st.queue.any { it.id == trackId }) {
+                st.queue.map { if (it.id == trackId) it.copy(isFavorite = isFavorite) else it }
+            } else {
+                st.queue
+            }
+            st.copy(currentTrack = updatedCurrent, queue = updatedQueue)
+        }
     }
 
     private fun applyOutputVolume(vol: Float) {

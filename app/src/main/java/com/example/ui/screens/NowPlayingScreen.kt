@@ -2,17 +2,23 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -65,8 +71,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -77,10 +81,14 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -90,6 +98,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -143,7 +155,8 @@ fun NowPlayingScreen(
     onDismissError: () -> Unit = {},
     spectrumViewMode: Int = 0,
     onSpectrumViewModeChange: (Int) -> Unit = {},
-    gestureControlsEnabled: Boolean = true
+    gestureControlsEnabled: Boolean = true,
+    isFavorite: Boolean = state.currentTrack?.isFavorite ?: false
 ) {
     BackHandler(onBack = onClose)
 
@@ -199,6 +212,11 @@ fun NowPlayingScreen(
     var tapFeedbackIsPlaying by remember { mutableStateOf(false) }
     var showTapFeedback by remember { mutableStateOf(false) }
 
+    var favToastToken by remember { mutableIntStateOf(0) }
+    var favToastAdded by remember { mutableStateOf(isFavorite) }
+    var showFavToast by remember { mutableStateOf(false) }
+    var favBounce by remember { mutableStateOf(false) }
+
     LaunchedEffect(tapFeedbackToken) {
         if (tapFeedbackToken > 0) {
             showTapFeedback = true
@@ -206,6 +224,31 @@ fun NowPlayingScreen(
             showTapFeedback = false
         }
     }
+    LaunchedEffect(favToastToken) {
+        if (favToastToken > 0) {
+            favBounce = true
+            showFavToast = true
+            delay(180L)
+            favBounce = false
+            delay(1420L)
+            showFavToast = false
+        }
+    }
+    val favScale by animateFloatAsState(
+        targetValue = if (favBounce) 1.28f else 1f,
+        animationSpec = spring(dampingRatio = 0.45f, stiffness = 500f),
+        label = "np_fav_scale"
+    )
+    val favContainerColor by animateColorAsState(
+        targetValue = if (isFavorite) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        animationSpec = tween(durationMillis = 200),
+        label = "np_fav_bg"
+    )
+    val favContentColor by animateColorAsState(
+        targetValue = if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        animationSpec = tween(durationMillis = 200),
+        label = "np_fav_tint"
+    )
 
     val animStageX by animateFloatAsState(
         targetValue = if (isStageDragging) stageDragX else 0f,
@@ -265,11 +308,11 @@ fun NowPlayingScreen(
                 )
             )
             // Block any unhandled taps, drags, or scrolls on empty areas from leaking through
-            // to the underlying Home/Library/Settings screen while keeping child controls working.
+            // to the underlying Home/Library/Settings screen without breaking child sliders/drags.
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
-                        val event = awaitPointerEvent(pass = PointerEventPass.Main)
+                        val event = awaitPointerEvent(pass = PointerEventPass.Final)
                         event.changes.forEach { change ->
                             if (!change.isConsumed) change.consume()
                         }
@@ -650,16 +693,27 @@ fun NowPlayingScreen(
                 }
                 if (!track.isTestSignal) {
                     FilledTonalIconButton(
-                        onClick = onToggleFavorite,
+                        onClick = {
+                            val nextFav = !isFavorite
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            favToastAdded = nextFav
+                            favToastToken++
+                            onToggleFavorite()
+                        },
                         colors = IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = if (track.isFavorite) cs.primaryContainer else cs.surfaceContainerHigh,
-                            contentColor = if (track.isFavorite) cs.onPrimaryContainer else cs.onSurfaceVariant
+                            containerColor = favContainerColor,
+                            contentColor = favContentColor
                         ),
-                        modifier = Modifier.testTag("np_favorite_btn")
+                        modifier = Modifier
+                            .graphicsLayer {
+                                scaleX = favScale
+                                scaleY = favScale
+                            }
+                            .testTag("np_favorite_btn")
                     ) {
                         Icon(
-                            imageVector = if (track.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                            contentDescription = "Favorite",
+                            imageVector = if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                            contentDescription = if (isFavorite) "Remove from Favorites" else "Add to Favorites",
                             modifier = Modifier.size(22.dp)
                         )
                     }
@@ -970,30 +1024,26 @@ fun NowPlayingScreen(
                         tint = cs.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
                     )
-                    Slider(
+                    SmoothVolumeSlider(
                         value = displayedVolume.coerceIn(0f, 1f),
-                        onValueChange = { v ->
+                        enabled = !bitPerfectMode,
+                        isDragging = isVolumeDragging,
+                        onVolumePreview = { v ->
                             val clamped = v.coerceIn(0f, 1f)
                             isVolumeDragging = true
                             pendingVolume = null
                             dragVolume = clamped
                             onVolumeChange(clamped)
                         },
-                        onValueChangeFinished = {
-                            val finalVol = dragVolume.coerceIn(0f, 1f)
+                        onVolumeCommit = { v ->
+                            val finalVol = v.coerceIn(0f, 1f)
                             pendingVolume = finalVol
+                            dragVolume = finalVol
                             isVolumeDragging = false
                             onVolumeChange(finalVol)
                         },
-                        enabled = !bitPerfectMode,
-                        colors = SliderDefaults.colors(
-                            thumbColor = cs.primary,
-                            activeTrackColor = cs.primary,
-                            inactiveTrackColor = cs.surfaceContainerHighest
-                        ),
                         modifier = Modifier
                             .weight(1f)
-                            .height(48.dp)
                             .testTag("np_volume_slider")
                     )
                     Text(
@@ -1061,6 +1111,45 @@ fun NowPlayingScreen(
                             maxLines = 1
                         )
                     }
+                }
+            }
+        }
+
+        // Crisp floating favorite confirmation pill visible over full-screen Now Playing
+        AnimatedVisibility(
+            visible = showFavToast,
+            enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.9f),
+            exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.92f),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 64.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = if (favToastAdded) cs.primaryContainer else cs.surfaceContainerHighest,
+                shadowElevation = 8.dp,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (favToastAdded) cs.primary.copy(alpha = 0.4f) else cs.outlineVariant.copy(alpha = 0.5f)
+                )
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = if (favToastAdded) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                        contentDescription = null,
+                        tint = if (favToastAdded) cs.primary else cs.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (favToastAdded) "Added to Favorites" else "Removed from Favorites",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (favToastAdded) cs.onPrimaryContainer else cs.onSurface,
+                        maxLines = 1
+                    )
                 }
             }
         }
@@ -1245,3 +1334,110 @@ fun NowPlayingScreen(
         }
     }
 }
+
+/**
+ * Direct-drag volume slider with zero touch-slop lag and 48dp touch height.
+ * Consumes down/move/up in a single gesture scope so parent swipes never interrupt scrubbing.
+ */
+@Composable
+private fun SmoothVolumeSlider(
+    value: Float,
+    enabled: Boolean,
+    isDragging: Boolean,
+    onVolumePreview: (Float) -> Unit,
+    onVolumeCommit: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val cs = MaterialTheme.colorScheme
+    val haptic = LocalHapticFeedback.current
+    val clamped = value.coerceIn(0f, 1f)
+    val currentEnabled by rememberUpdatedState(enabled)
+    val currentOnPreview by rememberUpdatedState(onVolumePreview)
+    val currentOnCommit by rememberUpdatedState(onVolumeCommit)
+    val thumbRadiusDp by animateDpAsState(
+        targetValue = if (isDragging) 9.dp else 7.dp,
+        animationSpec = spring(stiffness = 500f),
+        label = "vol_thumb_r"
+    )
+    val activeColor = if (enabled) cs.primary else cs.onSurface.copy(alpha = 0.32f)
+    val inactiveColor = cs.surfaceContainerHighest.copy(alpha = if (enabled) 1f else 0.45f)
+    val thumbColor = if (enabled) cs.primary else cs.onSurface.copy(alpha = 0.4f)
+
+    Canvas(
+        modifier = modifier
+            .height(48.dp)
+            .semantics {
+                contentDescription = "Software volume slider"
+                progressBarRangeInfo = ProgressBarRangeInfo(clamped, 0f..1f)
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (!currentEnabled) return@awaitEachGesture
+                    down.consume()
+                    val padPx = 9.dp.toPx()
+                    val usableW = (size.width - padPx * 2f).coerceAtLeast(1f)
+                    fun fractionFor(x: Float) = ((x - padPx) / usableW).coerceIn(0f, 1f)
+                    var latest = fractionFor(down.position.x)
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    currentOnPreview(latest)
+
+                    val pointerId = down.id
+                    while (true) {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Main)
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (!change.pressed) {
+                            change.consume()
+                            currentOnCommit(latest)
+                            break
+                        }
+                        change.consume()
+                        latest = fractionFor(change.position.x)
+                        currentOnPreview(latest)
+                    }
+                }
+            }
+    ) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        val padPx = 9.dp.toPx()
+        val trackH = if (isDragging) 6.dp.toPx() else 4.dp.toPx()
+        val centerY = h / 2f
+        val usableW = (w - padPx * 2f).coerceAtLeast(1f)
+        val thumbX = padPx + clamped * usableW
+
+        // Inactive track
+        drawRoundRect(
+            color = inactiveColor,
+            topLeft = Offset(padPx, centerY - trackH / 2f),
+            size = Size(usableW, trackH),
+            cornerRadius = CornerRadius(trackH / 2f, trackH / 2f)
+        )
+        // Active track
+        val fillW = (thumbX - padPx).coerceAtLeast(0f)
+        if (fillW > 0f) {
+            drawRoundRect(
+                color = activeColor,
+                topLeft = Offset(padPx, centerY - trackH / 2f),
+                size = Size(fillW, trackH),
+                cornerRadius = CornerRadius(trackH / 2f, trackH / 2f)
+            )
+        }
+        // Subtle halo while dragging
+        if (isDragging && enabled) {
+            drawCircle(
+                color = cs.primary.copy(alpha = 0.22f),
+                radius = 16.dp.toPx(),
+                center = Offset(thumbX, centerY)
+            )
+        }
+        // Thumb circle
+        drawCircle(
+            color = thumbColor,
+            radius = thumbRadiusDp.toPx(),
+            center = Offset(thumbX, centerY)
+        )
+    }
+}
+

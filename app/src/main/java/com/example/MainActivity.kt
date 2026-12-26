@@ -150,8 +150,6 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
     val engineStatuses by viewModel.engineStatuses.collectAsStateWithLifecycle()
     val testingEngineId by viewModel.testingEngineId.collectAsStateWithLifecycle()
     val engineTestResults by viewModel.engineTestResults.collectAsStateWithLifecycle()
-    val spectrum by viewModel.spectrum.collectAsStateWithLifecycle()
-    val waveform by viewModel.waveform.collectAsStateWithLifecycle()
     val outputDevices by viewModel.outputDevices.collectAsStateWithLifecycle()
     val usbDevices by viewModel.usbDevices.collectAsStateWithLifecycle()
     val allTracks by viewModel.allTracks.collectAsStateWithLifecycle()
@@ -352,32 +350,36 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                             gestureControlsEnabled = settings.gestureControlsEnabled,
                             bottomContentPadding = bottomListPadding
                         )
-                        AppTab.AUDIO_LAB -> AudioLabScreen(
-                            settings = settings,
-                            playbackState = playbackState,
-                            engineStatuses = engineStatuses,
-                            testingEngineId = testingEngineId,
-                            engineTestResults = engineTestResults,
-                            spectrum = spectrum,
-                            waveform = waveform,
-                            outputDevices = outputDevices,
-                            usbDevices = usbDevices,
-                            nativeMixerRateHz = viewModel.getNativeMixerRate(),
-                            nativeFramesPerBuffer = viewModel.getNativeBufferFrames(),
-                            onSelectEngine = viewModel::setPreferredEngine,
-                            onSelectDecoder = viewModel::setPreferredDecoder,
-                            onSelectOutputDevice = viewModel::setPreferredOutputDevice,
-                            onRequestUsbPermission = viewModel::requestUsbPermission,
-                            onRefreshOutputs = viewModel::refreshHardwareOutputs,
-                            onReprobeEngines = viewModel::reprobeEngines,
-                            onRunEngineTest = viewModel::runEngineSelfTest,
-                            onShareDiagnostics = viewModel::shareDiagnosticReport,
-                            onPlayTestSignal = viewModel::playTestSignal,
-                            spectrumViewMode = settings.spectrumViewMode,
-                            onSpectrumViewModeChange = viewModel::setSpectrumViewMode,
-                            gestureControlsEnabled = settings.gestureControlsEnabled,
-                            bottomContentPadding = bottomListPadding
-                        )
+                        AppTab.AUDIO_LAB -> {
+                            val labSpectrum by viewModel.spectrum.collectAsStateWithLifecycle()
+                            val labWaveform by viewModel.waveform.collectAsStateWithLifecycle()
+                            AudioLabScreen(
+                                settings = settings,
+                                playbackState = playbackState,
+                                engineStatuses = engineStatuses,
+                                testingEngineId = testingEngineId,
+                                engineTestResults = engineTestResults,
+                                spectrum = labSpectrum,
+                                waveform = labWaveform,
+                                outputDevices = outputDevices,
+                                usbDevices = usbDevices,
+                                nativeMixerRateHz = viewModel.getNativeMixerRate(),
+                                nativeFramesPerBuffer = viewModel.getNativeBufferFrames(),
+                                onSelectEngine = viewModel::setPreferredEngine,
+                                onSelectDecoder = viewModel::setPreferredDecoder,
+                                onSelectOutputDevice = viewModel::setPreferredOutputDevice,
+                                onRequestUsbPermission = viewModel::requestUsbPermission,
+                                onRefreshOutputs = viewModel::refreshHardwareOutputs,
+                                onReprobeEngines = viewModel::reprobeEngines,
+                                onRunEngineTest = viewModel::runEngineSelfTest,
+                                onShareDiagnostics = viewModel::shareDiagnosticReport,
+                                onPlayTestSignal = viewModel::playTestSignal,
+                                spectrumViewMode = settings.spectrumViewMode,
+                                onSpectrumViewModeChange = viewModel::setSpectrumViewMode,
+                                gestureControlsEnabled = settings.gestureControlsEnabled,
+                                bottomContentPadding = bottomListPadding
+                            )
+                        }
                         AppTab.DSP -> DspScreen(
                             settings = settings,
                             presets = dspPresets,
@@ -473,16 +475,27 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
             }
         }
 
-        // Full-Screen Now Playing overlay
+        // Full-Screen Now Playing overlay (spectrum/waveform only collected when a live visualizer mode is active)
         AnimatedVisibility(
             visible = showNowPlaying && playbackState.currentTrack != null,
             enter = slideInVertically { it } + fadeIn(),
             exit = slideOutVertically { it } + fadeOut()
         ) {
+            val emptyArr = remember { FloatArray(0) }
+            val activeSpectrum = if (settings.visualizerStyle != 0) {
+                viewModel.spectrum.collectAsStateWithLifecycle().value
+            } else emptyArr
+            val activeWaveform = if (settings.visualizerStyle == 2 || settings.visualizerStyle == 3) {
+                viewModel.waveform.collectAsStateWithLifecycle().value
+            } else emptyArr
+            val currentIsFavorite = remember(favoriteTracks, playbackState.currentTrack?.id) {
+                val curId = playbackState.currentTrack?.id
+                curId != null && favoriteTracks.any { it.id == curId }
+            }
             NowPlayingScreen(
                 state = playbackState,
-                spectrum = spectrum,
-                waveform = waveform,
+                spectrum = activeSpectrum,
+                waveform = activeWaveform,
                 visualizerStyle = settings.visualizerStyle,
                 bitPerfectMode = settings.bitPerfectMode,
                 outputDevices = outputDevices,
@@ -510,7 +523,8 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                 onDismissError = viewModel.playback::clearError,
                 spectrumViewMode = settings.spectrumViewMode,
                 onSpectrumViewModeChange = viewModel::setSpectrumViewMode,
-                gestureControlsEnabled = settings.gestureControlsEnabled
+                gestureControlsEnabled = settings.gestureControlsEnabled,
+                isFavorite = currentIsFavorite
             )
         }
 

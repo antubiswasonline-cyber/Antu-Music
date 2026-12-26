@@ -26,15 +26,12 @@ import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
-import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Usb
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -127,31 +124,16 @@ fun HomeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        AnimatedAntuLogo(size = 42.dp, isPlaying = playbackState.isPlaying)
-                        Spacer(Modifier.width(12.dp))
-                        AntuMusicWordmark(
-                            style = MaterialTheme.typography.headlineSmall.copy(
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = (-0.5).sp
-                            )
+                    AnimatedAntuLogo(size = 42.dp, isPlaying = playbackState.isPlaying)
+                    Spacer(Modifier.width(12.dp))
+                    AntuMusicWordmark(
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = (-0.5).sp
                         )
-                    }
-                    FilledTonalIconButton(
-                        onClick = onOpenAudioInfo,
-                        colors = IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = cs.surfaceContainerHigh,
-                            contentColor = cs.onSurface
-                        )
-                    ) {
-                        Icon(Icons.Rounded.Info, contentDescription = "Audio signal info", modifier = Modifier.size(20.dp))
-                    }
+                    )
                 }
                 HorizontalDivider(
                     thickness = 0.5.dp,

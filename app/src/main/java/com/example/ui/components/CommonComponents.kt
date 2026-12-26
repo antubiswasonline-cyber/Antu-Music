@@ -189,63 +189,86 @@ fun AnimatedAntuLogo(
     isPlaying: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "antu_logo_anim")
-    val ringRotation by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (isPlaying) 3200 else 7500, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "antu_logo_ring_rot"
-    )
-    val gradPhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (isPlaying) 2400 else 4800, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "antu_logo_grad_phase"
-    )
-    val wavePhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (Math.PI * 2.0).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (isPlaying) 950 else 2800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "antu_logo_wave_phase"
-    )
-    val pulseScale by infiniteTransition.animateFloat(
-        initialValue = if (isPlaying) 0.96f else 0.985f,
-        targetValue = if (isPlaying) 1.055f else 1.02f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (isPlaying) 900 else 2200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "antu_logo_pulse"
-    )
-    val tiltDeg by infiniteTransition.animateFloat(
-        initialValue = if (isPlaying) -3.0f else -1.0f,
-        targetValue = if (isPlaying) 3.0f else 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (isPlaying) 1800 else 4400, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "antu_logo_tilt"
-    )
+    val ringRotation: Float
+    val gradPhase: Float
+    val wavePhase: Float
+    val pulseScale: Float
+    val tiltDeg: Float
+    if (isPlaying) {
+        val infiniteTransition = rememberInfiniteTransition(label = "antu_logo_anim")
+        val rot by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 3200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "antu_logo_ring_rot"
+        )
+        val gPhase by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2400, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "antu_logo_grad_phase"
+        )
+        val wPhase by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (Math.PI * 2.0).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 950, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "antu_logo_wave_phase"
+        )
+        val pScale by infiniteTransition.animateFloat(
+            initialValue = 0.96f,
+            targetValue = 1.055f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "antu_logo_pulse"
+        )
+        val tilt by infiniteTransition.animateFloat(
+            initialValue = -3.0f,
+            targetValue = 3.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1800, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "antu_logo_tilt"
+        )
+        ringRotation = rot
+        gradPhase = gPhase
+        wavePhase = wPhase
+        pulseScale = pScale
+        tiltDeg = tilt
+    } else {
+        ringRotation = 0f
+        gradPhase = 0.5f
+        wavePhase = 0f
+        pulseScale = 1f
+        tiltDeg = 0f
+    }
 
     val cs = MaterialTheme.colorScheme
-    val highlight = lerp(cs.primary, cs.onPrimaryContainer, 0.42f)
-    val ringColors = listOf(
-        cs.primary,
-        cs.secondary,
-        cs.tertiary,
-        highlight,
-        cs.primary
-    )
-    val discBg = lerp(cs.surfaceContainerLowest, cs.primaryContainer, 0.24f)
+    val highlight = remember(cs.primary, cs.onPrimaryContainer) { lerp(cs.primary, cs.onPrimaryContainer, 0.42f) }
+    val ringColors = remember(cs.primary, cs.secondary, cs.tertiary, highlight) {
+        listOf(cs.primary, cs.secondary, cs.tertiary, highlight, cs.primary)
+    }
+    val emblemColors = remember(highlight, cs.primary, cs.secondary, cs.tertiary) {
+        listOf(highlight, cs.primary, cs.secondary, cs.tertiary)
+    }
+    val discBg = remember(cs.surfaceContainerLowest, cs.primaryContainer) {
+        lerp(cs.surfaceContainerLowest, cs.primaryContainer, 0.24f)
+    }
+    val aTopPath = remember { Path() }
+    val leftLegPath = remember { Path() }
+    val rightLegPath = remember { Path() }
+    val baseHeights = remember { floatArrayOf(0.11f, 0.21f, 0.28f, 0.19f, 0.10f) }
 
     Box(
         modifier = modifier.size(size),
@@ -284,7 +307,7 @@ fun AnimatedAntuLogo(
 
             val shift = (gradPhase - 0.5f) * h * 0.45f
             val emblemBrush = Brush.linearGradient(
-                colors = listOf(highlight, cs.primary, cs.secondary, cs.tertiary),
+                colors = emblemColors,
                 start = Offset(w * 0.18f, shift),
                 end = Offset(w * 0.82f, h + shift)
             )
@@ -298,47 +321,41 @@ fun AnimatedAntuLogo(
             val gapBotY = h * 0.575f
             val legThickness = w * 0.145f
 
-            val aTopPath = Path().apply {
-                // Upper arch of "A"
-                moveTo(w * 0.5f - apexHalfW, topY)
-                lineTo(w * 0.5f + apexHalfW, topY)
-                // Right outer edge down to gap
-                val tGapTop = (gapTopY - topY) / (botY - topY)
-                val rightOuterX = w * 0.5f + apexHalfW + (outerBotHalfW - apexHalfW) * tGapTop
-                val leftOuterX = w * 0.5f - apexHalfW - (outerBotHalfW - apexHalfW) * tGapTop
-                lineTo(rightOuterX, gapTopY)
-                lineTo(rightOuterX - legThickness * 0.92f, gapTopY)
-                // Inner apex triangle
-                lineTo(w * 0.5f, h * 0.335f)
-                lineTo(leftOuterX + legThickness * 0.92f, gapTopY)
-                lineTo(leftOuterX, gapTopY)
-                close()
-            }
+            aTopPath.reset()
+            aTopPath.moveTo(w * 0.5f - apexHalfW, topY)
+            aTopPath.lineTo(w * 0.5f + apexHalfW, topY)
+            val tGapTop = (gapTopY - topY) / (botY - topY)
+            val rightOuterX = w * 0.5f + apexHalfW + (outerBotHalfW - apexHalfW) * tGapTop
+            val leftOuterX = w * 0.5f - apexHalfW - (outerBotHalfW - apexHalfW) * tGapTop
+            aTopPath.lineTo(rightOuterX, gapTopY)
+            aTopPath.lineTo(rightOuterX - legThickness * 0.92f, gapTopY)
+            aTopPath.lineTo(w * 0.5f, h * 0.335f)
+            aTopPath.lineTo(leftOuterX + legThickness * 0.92f, gapTopY)
+            aTopPath.lineTo(leftOuterX, gapTopY)
+            aTopPath.close()
             drawPath(path = aTopPath, brush = emblemBrush)
 
             // Left lower leg
             val tGapBot = (gapBotY - topY) / (botY - topY)
             val leftOuterBotGapX = w * 0.5f - apexHalfW - (outerBotHalfW - apexHalfW) * tGapBot
             val leftOuterBaseX = w * 0.5f - outerBotHalfW
-            val leftLegPath = Path().apply {
-                moveTo(leftOuterBotGapX, gapBotY)
-                lineTo(leftOuterBotGapX + legThickness * 0.92f, gapBotY)
-                lineTo(leftOuterBaseX + legThickness * 0.96f, botY)
-                lineTo(leftOuterBaseX, botY)
-                close()
-            }
+            leftLegPath.reset()
+            leftLegPath.moveTo(leftOuterBotGapX, gapBotY)
+            leftLegPath.lineTo(leftOuterBotGapX + legThickness * 0.92f, gapBotY)
+            leftLegPath.lineTo(leftOuterBaseX + legThickness * 0.96f, botY)
+            leftLegPath.lineTo(leftOuterBaseX, botY)
+            leftLegPath.close()
             drawPath(path = leftLegPath, brush = emblemBrush)
 
             // Right lower leg
             val rightOuterBotGapX = w * 0.5f + apexHalfW + (outerBotHalfW - apexHalfW) * tGapBot
             val rightOuterBaseX = w * 0.5f + outerBotHalfW
-            val rightLegPath = Path().apply {
-                moveTo(rightOuterBotGapX - legThickness * 0.92f, gapBotY)
-                lineTo(rightOuterBotGapX, gapBotY)
-                lineTo(rightOuterBaseX, botY)
-                lineTo(rightOuterBaseX - legThickness * 0.96f, botY)
-                close()
-            }
+            rightLegPath.reset()
+            rightLegPath.moveTo(rightOuterBotGapX - legThickness * 0.92f, gapBotY)
+            rightLegPath.lineTo(rightOuterBotGapX, gapBotY)
+            rightLegPath.lineTo(rightOuterBaseX, botY)
+            rightLegPath.lineTo(rightOuterBaseX - legThickness * 0.96f, botY)
+            rightLegPath.close()
             drawPath(path = rightLegPath, brush = emblemBrush)
 
             // 5 live animated soundwave equalizer bars centered inside the "A" crossbar
@@ -348,8 +365,7 @@ fun AnimatedAntuLogo(
             val totalBarsW = barCount * barW + (barCount - 1) * barGap
             val startX = (w - totalBarsW) / 2f
             val centerBarY = (gapTopY + gapBotY) * 0.5f
-            val baseHeights = floatArrayOf(0.11f, 0.21f, 0.28f, 0.19f, 0.10f)
-            val ampFactor = if (isPlaying) 0.42f else 0.16f
+            val ampFactor = if (isPlaying) 0.42f else 0.0f
 
             for (i in 0 until barCount) {
                 val wave = kotlin.math.sin(wavePhase + i * 1.15f)
@@ -930,16 +946,22 @@ fun LiveRadialVisualizerCanvas(
     val ballistics = remember { SpectrumBallistics() }
     val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 10f), 0f) }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "radial_viz_anim")
-    val haloAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (isPlaying) 14000 else 28000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "radial_halo_rot"
-    )
+    val haloAngle: Float
+    if (isPlaying) {
+        val infiniteTransition = rememberInfiniteTransition(label = "radial_viz_anim")
+        val rot by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 14000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "radial_halo_rot"
+        )
+        haloAngle = rot
+    } else {
+        haloAngle = 0f
+    }
 
     Canvas(modifier = modifier) {
         val w = size.width

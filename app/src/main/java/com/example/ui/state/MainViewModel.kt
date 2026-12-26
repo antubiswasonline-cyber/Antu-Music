@@ -187,10 +187,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _bannerMessage.value = null
     }
 
-    // Playback actions
+    // Playback actions — keep user on current screen showing Mini Player only
     fun playTrackList(tracks: List<AudioTrackItem>, index: Int) {
         playback.playQueue(tracks, index)
-        _showNowPlaying.value = true
     }
 
     fun playTestSignal(signal: ReferenceTestSignal) {
@@ -202,8 +201,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleFavorite(track: AudioTrackItem) {
         if (track.id <= 0) return
+        val currentlyFavorite = allTracks.value.firstOrNull { it.id == track.id }?.isFavorite
+            ?: favoriteTracks.value.any { it.id == track.id }
+        val newFavorite = !currentlyFavorite
+        playback.updateTrackFavorite(track.id, newFavorite)
+        _bannerMessage.value = if (newFavorite) "Added to Favorites" else "Removed from Favorites"
         viewModelScope.launch {
-            repo.setFavorite(track.id, !track.isFavorite)
+            repo.setFavorite(track.id, newFavorite)
         }
     }
 
@@ -256,7 +260,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _bannerMessage.value = "Imported \"${item.title}\" (${item.qualityBadge})"
                 if (playImmediately) {
                     playback.playSingle(item)
-                    _showNowPlaying.value = true
                 }
             } else {
                 _bannerMessage.value = "Could not parse selected audio file"

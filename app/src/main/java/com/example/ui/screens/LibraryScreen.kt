@@ -409,8 +409,6 @@ fun LibraryScreen(
                                 onClick = { onPlayQueue(tracks, idx) },
                                 onToggleFavorite = {
                                     onToggleFavorite(track)
-                                    val msg = if (track.isFavorite) "Removed from Favorites" else "Added to Favorites"
-                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 },
                                 onEnqueueNext = {
                                     onEnqueueNext(track)
@@ -432,7 +430,9 @@ fun LibraryScreen(
                 }
             }
             LibraryFilter.ALBUMS -> {
-                val grouped = tracks.groupBy { it.album.ifBlank { "Unknown Album" } }.entries.sortedBy { it.key.lowercase() }
+                val grouped = remember(tracks) {
+                    tracks.groupBy { it.album.ifBlank { "Unknown Album" } }.entries.sortedBy { it.key.lowercase() }
+                }
                 if (grouped.isEmpty()) {
                     EmptyStateCard(icon = Icons.Rounded.Album, title = "No albums yet", message = "Scan or import music files to browse albums.", modifier = Modifier.then(tabSwipeModifier).padding(20.dp))
                 } else {
@@ -469,7 +469,9 @@ fun LibraryScreen(
                 }
             }
             LibraryFilter.ARTISTS -> {
-                val grouped = tracks.groupBy { it.artist.ifBlank { "Unknown Artist" } }.entries.sortedBy { it.key.lowercase() }
+                val grouped = remember(tracks) {
+                    tracks.groupBy { it.artist.ifBlank { "Unknown Artist" } }.entries.sortedBy { it.key.lowercase() }
+                }
                 if (grouped.isEmpty()) {
                     EmptyStateCard(icon = Icons.Rounded.Person, title = "No artists yet", message = "Scan or import music files to browse artists.", modifier = Modifier.then(tabSwipeModifier).padding(20.dp))
                 } else {
@@ -505,7 +507,9 @@ fun LibraryScreen(
                 }
             }
             LibraryFilter.FOLDERS -> {
-                val grouped = tracks.groupBy { it.folderPath.ifBlank { "Imported" } }.entries.sortedBy { it.key.lowercase() }
+                val grouped = remember(tracks) {
+                    tracks.groupBy { it.folderPath.ifBlank { "Imported" } }.entries.sortedBy { it.key.lowercase() }
+                }
                 if (grouped.isEmpty()) {
                     EmptyStateCard(
                         icon = Icons.Rounded.Folder,
@@ -732,8 +736,6 @@ fun LibraryScreen(
                                 onClick = { onPlayQueue(favorites, idx) },
                                 onToggleFavorite = {
                                     onToggleFavorite(track)
-                                    val msg = if (track.isFavorite) "Removed from Favorites" else "Added to Favorites"
-                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 },
                                 onEnqueueNext = {
                                     onEnqueueNext(track)
@@ -764,7 +766,11 @@ fun LibraryScreen(
             col.customPlaylistId?.let(observePlaylistTracks) ?: emptyFlow()
         }
         val livePlaylistTracks by liveTracksFlow.collectAsStateWithLifecycle(initialValue = col.tracks)
-        val displayTracks = if (col.customPlaylistId != null) livePlaylistTracks else col.tracks
+        val favoriteIds = remember(favorites) { favorites.mapTo(HashSet()) { it.id } }
+        val displayTracks = remember(col.customPlaylistId, livePlaylistTracks, col.tracks, favoriteIds) {
+            val raw = if (col.customPlaylistId != null) livePlaylistTracks else col.tracks
+            raw.map { t -> if (t.isFavorite == (t.id in favoriteIds)) t else t.copy(isFavorite = t.id in favoriteIds) }
+        }
 
         ModalBottomSheet(onDismissRequest = { openedCollection = null }) {
             Column(

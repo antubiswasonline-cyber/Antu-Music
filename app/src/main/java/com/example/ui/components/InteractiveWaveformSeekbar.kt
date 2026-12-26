@@ -70,16 +70,22 @@ fun InteractiveWaveformSeekbar(
         }
     }
 
-    val pulseTransition = rememberInfiniteTransition(label = "wf_seek_pulse")
-    val pulse by pulseTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "wf_seek_pulse_val"
-    )
+    val pulse: Float
+    if (isPlaying) {
+        val pulseTransition = rememberInfiniteTransition(label = "wf_seek_pulse")
+        val p by pulseTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "wf_seek_pulse_val"
+        )
+        pulse = p
+    } else {
+        pulse = 0f
+    }
 
     val playedColor = cs.primary
     val activeAccent = lerp(cs.primary, cs.onPrimaryContainer, 0.35f)
