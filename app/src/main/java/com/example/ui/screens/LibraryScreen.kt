@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -260,12 +261,14 @@ fun LibraryScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(MaterialTheme.colorScheme.background),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
         // Spacious Editorial Header (swipe left/right to switch tabs when gestures enabled)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 1120.dp)
                 .then(tabSwipeModifier)
                 .padding(start = 20.dp, end = 8.dp, top = 16.dp, bottom = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -341,6 +344,7 @@ fun LibraryScreen(
             ),
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 1120.dp)
                 .padding(horizontal = 18.dp, vertical = 6.dp)
                 .testTag("library_search_input")
         )
@@ -348,6 +352,7 @@ fun LibraryScreen(
         // Expressive Material You tonal filter pills (swipe strictly switches between these 6 tabs)
         LazyRow(
             state = filterRowState,
+            modifier = Modifier.widthIn(max = 1120.dp).fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -383,7 +388,7 @@ fun LibraryScreen(
             targetState = activeFilter,
             transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
             label = "library_filter_content",
-            modifier = Modifier.fillMaxWidth().weight(1f)
+            modifier = Modifier.fillMaxWidth().widthIn(max = 1120.dp).weight(1f)
         ) { currentFilter ->
         when (currentFilter) {
             LibraryFilter.TRACKS -> {

@@ -1,6 +1,7 @@
 package com.example.audio.dsp
 
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.log10
 import kotlin.math.max
@@ -29,11 +30,22 @@ class FftAnalyzer(
     private val latestWaveform = FloatArray(128)
     private val tempWave = FloatArray(128)
 
-    fun pushStereo(stereoBuffer: FloatArray, frameCount: Int) {
+    @Volatile private var latestPeakLeftDb = -96f
+    @Volatile private var latestPeakRightDb = -96f
+    @Volatile private var latestRmsLeftDb = -96f
+    @Volatile private var latestRmsRightDb = -96f
+    @Volatile private var latestClippedSamples = 0L
+
+    fun pushStereo(stereoBuffer: FloatArray, frameCount: Int, meters: SignalMeterReading? = null) {
         if (frameCount <= 0) return
+        val safeFrames = frameCount.coerceAtMost(stereoBuffer.size / 2)
+        if (safeFrames <= 0) return
+
         synchronized(lock) {
-            for (i in 0 until frameCount) {
-                val mono = 0.5f * (stereoBuffer[i * 2] + stereoBuffer[i * 2 + 1])
+            for (i in 0 until safeFrames) {
+                val l = stereoBuffer[i * 2]
+                val r = stereoBuffer[i * 2 + 1]
+                val mono = if (l.isFinite() && r.isFinite()) 0.5f * (l + r) else 0f
                 sampleRing[ringPos] = mono
                 ringPos = (ringPos + 1) % fftSize
             }
@@ -97,6 +109,14 @@ class FftAnalyzer(
                 val prev = latestMagnitudes[b]
                 latestMagnitudes[b] = if (norm > prev) norm else prev * 0.80f + norm * 0.20f
             }
+
+            if (meters != null) {
+                latestPeakLeftDb = meters.peakLeftDb
+                latestPeakRightDb = meters.peakRightDb
+                latestRmsLeftDb = meters.rmsLeftDb
+                latestRmsRightDb = meters.rmsRightDb
+                latestClippedSamples = meters.clippedSamples
+            }
         }
     }
 
@@ -108,13 +128,40 @@ class FftAnalyzer(
             }
             for (i in latestWaveform.indices) {
                 latestWaveform[i] *= 0.84f
-                if (kotlin.math.abs(latestWaveform[i]) < 0.002f) latestWaveform[i] = 0f
+                if (abs(latestWaveform[i]) < 0.002f) latestWaveform[i] = 0f
             }
+            latestPeakLeftDb = if (latestPeakLeftDb <= -95f) -96f else max(-96f, latestPeakLeftDb - 4.5f)
+            latestPeakRightDb = if (latestPeakRightDb <= -95f) -96f else max(-96f, latestPeakRightDb - 4.5f)
+            latestRmsLeftDb = if (latestRmsLeftDb <= -95f) -96f else max(-96f, latestRmsLeftDb - 4.5f)
+            latestRmsRightDb = if (latestRmsRightDb <= -95f) -96f else max(-96f, latestRmsRightDb - 4.5f)
+        }
+    }
+
+    fun reset() {
+        synchronized(lock) {
+            sampleRing.fill(0f)
+            ringPos = 0
+            latestMagnitudes.fill(0f)
+            latestWaveform.fill(0f)
+            tempWave.fill(0f)
+            latestPeakLeftDb = -96f
+            latestPeakRightDb = -96f
+            latestRmsLeftDb = -96f
+            latestRmsRightDb = -96f
+            latestClippedSamples = 0L
         }
     }
 
     fun snapshotSpectrum(): FloatArray = synchronized(lock) { latestMagnitudes.copyOf() }
     fun snapshotWaveform(): FloatArray = synchronized(lock) { latestWaveform.copyOf() }
+
+    fun snapshotMeters(): SignalMeterReading = SignalMeterReading(
+        peakLeftDb = latestPeakLeftDb,
+        peakRightDb = latestPeakRightDb,
+        rmsLeftDb = latestRmsLeftDb,
+        rmsRightDb = latestRmsRightDb,
+        clippedSamples = latestClippedSamples
+    )
 
     private fun computeFft(re: FloatArray, im: FloatArray) {
         val n = re.size

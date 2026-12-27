@@ -105,6 +105,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.core.model.OutputDeviceInfo
 import com.example.core.model.PlaybackState
 import com.example.core.model.RepeatMode
@@ -322,16 +323,20 @@ fun NowPlayingScreen(
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(horizontal = 22.dp, vertical = 8.dp)
     ) {
-        val isCompact = maxHeight < 710.dp
-        val isVeryCompact = maxHeight < 620.dp
+        val isWide = maxWidth >= 680.dp
+        val isCompact = maxHeight < 710.dp && !isWide
+        val isVeryCompact = maxHeight < 620.dp && !isWide
         val gapLg = if (isVeryCompact) 6.dp else if (isCompact) 9.dp else 12.dp
         val gapSm = if (isVeryCompact) 2.dp else if (isCompact) 4.dp else 7.dp
-        val playSize = if (isVeryCompact) 64.dp else if (isCompact) 72.dp else 80.dp
+        val playSize = if (isVeryCompact) 64.dp else if (isCompact) 72.dp else 82.dp
         val skipIconSize = if (isCompact) 30.dp else 34.dp
-        val maxStageWidth = maxWidth
+        val maxStageWidth = if (isWide) 620.dp else maxWidth
 
         Column(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 760.dp)
+                .align(Alignment.Center),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             // Minimalist Drag Indicator + Top Bar (swipe down to dismiss)
@@ -400,8 +405,12 @@ fun NowPlayingScreen(
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     AntuMusicWordmark(
-                        style = (if (isCompact) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium)
-                            .copy(fontWeight = FontWeight.ExtraBold),
+                        style = (if (isCompact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall)
+                            .copy(
+                                fontWeight = FontWeight.Black,
+                                fontSize = if (isCompact) 22.sp else 26.sp,
+                                letterSpacing = (-0.6).sp
+                            ),
                         contentAlignment = Alignment.Center
                     )
                     Text(

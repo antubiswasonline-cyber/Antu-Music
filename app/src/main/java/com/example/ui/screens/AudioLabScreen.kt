@@ -13,6 +13,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -167,15 +169,23 @@ fun AudioLabScreen(
         Modifier
     }
 
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+    ) {
+        val isWideLab = maxWidth >= 680.dp
+        val vizHeight = if (isWideLab) 144.dp else 108.dp
+    Column(
+        modifier = Modifier
+            .fillMaxSize(),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
         // Pinned Header (swipe L/R to cycle lab sections)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 1120.dp)
                 .then(labSwipeModifier)
                 .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -197,6 +207,7 @@ fun AudioLabScreen(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 1120.dp)
                 .padding(horizontal = 16.dp),
             shape = RoundedCornerShape(28.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -236,7 +247,7 @@ fun AudioLabScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(74.dp),
+                        .height(vizHeight),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OpenGlSpectrumView(
@@ -319,6 +330,7 @@ fun AudioLabScreen(
             label = "lab_section_content",
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 1120.dp)
                 .weight(1f)
                 .then(labSwipeModifier)
         ) { currentSection ->
@@ -718,5 +730,6 @@ fun AudioLabScreen(
         }
         }
         }
+    }
     }
 }

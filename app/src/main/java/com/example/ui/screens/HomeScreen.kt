@@ -2,10 +2,9 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,9 +15,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -26,8 +24,6 @@ import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material3.HorizontalDivider
@@ -36,17 +32,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -62,7 +53,6 @@ import com.example.core.model.ReferenceSignals
 import com.example.core.model.ReferenceTestSignal
 import com.example.core.model.UsbDacDeviceInfo
 import com.example.core.preferences.UserSettings
-import com.example.ui.components.AlbumArtImage
 import com.example.ui.components.AnimatedAntuLogo
 import com.example.ui.components.AntuMusicWordmark
 import com.example.ui.components.BitPerfectBadge
@@ -91,375 +81,274 @@ fun HomeScreen(
     onPlayTestSignal: (ReferenceTestSignal) -> Unit,
     bottomContentPadding: Dp = 16.dp
 ) {
-    val hiResCount = allTracks.count { it.isHiRes }
-    val losslessCount = allTracks.count { it.isLossless }
+    val hiResCount = remember(allTracks) { allTracks.count { it.isHiRes } }
+    val losslessCount = remember(allTracks) { allTracks.count { it.isLossless } }
     val activeOut = outputDevices.firstOrNull { it.id == settings.preferredOutputDeviceId }
         ?: outputDevices.firstOrNull { it.type == OutputRouteType.USB_DAC }
         ?: outputDevices.firstOrNull { it.type == OutputRouteType.WIRED }
         ?: outputDevices.firstOrNull()
     val hasUsbDac = usbDevices.any { it.isAudioClass } || outputDevices.any { it.type == OutputRouteType.USB_DAC }
-    val featuredTrack = playbackState.currentTrack ?: recentlyPlayed.firstOrNull() ?: favorites.firstOrNull() ?: allTracks.firstOrNull()
-    val recentSource = remember(recentlyPlayed, favorites, allTracks) {
-        (recentlyPlayed + favorites + allTracks).distinctBy { it.id }.take(10)
-    }
-
-    val haptics = LocalHapticFeedback.current
-    val density = LocalDensity.current
-    val swipeThresholdPx = remember(density) { with(density) { 64.dp.toPx() } }
     val cs = MaterialTheme.colorScheme
 
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(cs.background)
     ) {
-        // 1. Pinned Top App Header with opaque backing (never scrolls away or bleeds through)
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            color = cs.background,
-            tonalElevation = 0.dp
-        ) {
-            Column {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    AnimatedAntuLogo(size = 42.dp, isPlaying = playbackState.isPlaying)
-                    Spacer(Modifier.width(12.dp))
-                    AntuMusicWordmark(
-                        style = MaterialTheme.typography.headlineSmall.copy(
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = (-0.5).sp
-                        )
-                    )
-                }
-                HorizontalDivider(
-                    thickness = 0.5.dp,
-                    color = cs.outlineVariant.copy(alpha = 0.35f)
-                )
-            }
-        }
+        val isWide = maxWidth >= 680.dp
+        val isNarrow = maxWidth < 360.dp
+        val hPad = if (isWide) 24.dp else if (isNarrow) 12.dp else 16.dp
+        val wordmarkSp = if (isWide) 34.sp else if (isNarrow) 26.sp else 30.sp
+        val logoSize = if (isWide) 54.dp else if (isNarrow) 44.dp else 48.dp
 
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .background(cs.background),
-            contentPadding = PaddingValues(top = 14.dp, bottom = bottomContentPadding),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
-        ) {
-
-        // 2. Full-Width Hero Featured / Scan Card
-        item {
-            val heroSwipe = if (settings.gestureControlsEnabled) {
-                Modifier
-                    .pointerInput(swipeThresholdPx, onOpenLibrary, onOpenAudioLab) {
-                        var totalX = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = { totalX = 0f },
-                            onDragCancel = { totalX = 0f },
-                            onDragEnd = {
-                                when {
-                                    totalX <= -swipeThresholdPx -> {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onOpenLibrary()
-                                    }
-                                    totalX >= swipeThresholdPx -> {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onOpenAudioLab()
-                                    }
-                                }
-                                totalX = 0f
-                            },
-                            onHorizontalDrag = { change, dragAmount ->
-                                totalX += dragAmount
-                                if (kotlin.math.abs(totalX) > 12f) change.consume()
-                            }
-                        )
-                    }
-                    .pointerInput(allTracks, onPlayTrack, onScanStorage) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                if (allTracks.isNotEmpty()) onPlayTrack(allTracks, 0) else onScanStorage()
-                            }
-                        )
-                    }
-            } else Modifier
-
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 1. Pinned Bold Material You Brand Header (opaque backing, no Info icon)
             Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .clip(RoundedCornerShape(28.dp))
-                    .then(heroSwipe)
-                    .clickable {
-                        when {
-                            featuredTrack != null && allTracks.isNotEmpty() -> {
-                                val idx = allTracks.indexOfFirst { it.id == featuredTrack.id }.coerceAtLeast(0)
-                                onPlayTrack(allTracks, idx)
-                            }
-                            else -> onScanStorage()
-                        }
-                    }
-                    .testTag("home_scan_button"),
-                shape = RoundedCornerShape(28.dp),
-                color = cs.primaryContainer,
-                tonalElevation = 3.dp
+                modifier = Modifier.fillMaxWidth(),
+                color = cs.background,
+                tonalElevation = 0.dp
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            Brush.linearGradient(
-                                listOf(
-                                    lerp(cs.primaryContainer, cs.primary, 0.24f),
-                                    cs.surfaceContainerHigh
-                                )
-                            )
-                        )
-                        .padding(20.dp)
-                ) {
+                Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 1120.dp)
+                            .padding(horizontal = hPad + 4.dp, vertical = if (isWide) 16.dp else 14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = if (playbackState.isPlaying) "NOW PLAYING" else if (featuredTrack != null) "RESUME LISTENING" else "HI-RES AUDIO ENGINE",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = cs.primary
-                            )
-                            Text(
-                                text = featuredTrack?.title ?: "Antu Hi-Res Player",
-                                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                                color = cs.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = featuredTrack?.let { "${it.artist} · ${it.formatShort}" }
-                                    ?: "Tap to scan local FLAC, WAV, Opus & DSD files",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = cs.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Surface(
-                            shape = CircleShape,
-                            color = cs.primary,
-                            modifier = Modifier.size(52.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (allTracks.isNotEmpty()) Icons.Rounded.PlayArrow else Icons.Rounded.Refresh,
-                                    contentDescription = if (allTracks.isNotEmpty()) "Play featured" else "Scan music",
-                                    tint = cs.onPrimary,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
-                        }
+                        AnimatedAntuLogo(size = logoSize, isPlaying = playbackState.isPlaying)
+                        Spacer(Modifier.width(14.dp))
+                        AntuMusicWordmark(
+                            style = MaterialTheme.typography.headlineLarge.copy(
+                                fontWeight = FontWeight.Black,
+                                fontSize = wordmarkSp,
+                                letterSpacing = (-0.8).sp
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
                     }
-                }
-            }
-        }
-
-        // 3. Three-Column Library & Output Stats Row
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                HomeStatCard("TRACKS", "${allTracks.size}", "$losslessCount Lossless", onOpenLibrary, Modifier.weight(1f))
-                HomeStatCard("HI-RES", "$hiResCount", "24-bit+ Masters", onOpenLibrary, Modifier.weight(1f))
-                HomeStatCard(
-                    if (hasUsbDac) "USB DAC" else "OUTPUT",
-                    formatSampleRate(nativeMixerRateHz),
-                    activeOut?.productName?.take(12) ?: "Speaker",
-                    onOpenAudioInfo,
-                    Modifier.weight(1f).testTag("home_signal_path_card")
-                )
-            }
-        }
-
-        // 4. Quick Action Grid
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                HomeActionTile(Icons.Rounded.CreateNewFolder, "Import Folder", onImportFolder, Modifier.weight(1f).testTag("home_import_folder_button"))
-                HomeActionTile(Icons.Rounded.AudioFile, "Open File", onImportFile, Modifier.weight(1f))
-                HomeActionTile(Icons.Rounded.Science, "Audio Lab", onOpenAudioLab, Modifier.weight(1f))
-            }
-        }
-
-        // 5. Recently Played / Collection Carousel
-        if (recentSource.isNotEmpty()) {
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SectionHeader(
-                        title = if (recentlyPlayed.isNotEmpty()) "Recently Played" else "Your Collection",
-                        subtitle = "Tap any artwork to start listening",
-                        actionLabel = "Library",
-                        onAction = onOpenLibrary,
-                        modifier = Modifier.padding(horizontal = 20.dp)
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = cs.outlineVariant.copy(alpha = 0.30f)
                     )
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        items(recentSource, key = { it.id }) { track ->
-                            Surface(
-                                modifier = Modifier
-                                    .width(136.dp)
-                                    .clip(RoundedCornerShape(22.dp))
-                                    .clickable {
-                                        val idx = recentSource.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
-                                        onPlayTrack(recentSource, idx)
-                                    },
-                                shape = RoundedCornerShape(22.dp),
-                                color = cs.surfaceContainerLow
-                            ) {
-                                Column(modifier = Modifier.padding(10.dp)) {
-                                    AlbumArtImage(
-                                        artworkPath = track.artworkPath,
-                                        contentDescription = track.title,
-                                        size = 116.dp,
-                                        cornerRadius = 16.dp
-                                    )
-                                    Spacer(Modifier.height(8.dp))
-                                    Text(
-                                        text = track.title,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = cs.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "${track.artist} · ${track.formatShort}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = cs.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                    }
                 }
             }
-        }
 
-        // 6. Active Signal Path Status Card
-        item {
-            Surface(
+            // 2. Adaptive Bento Dashboard Feed
+            LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .clickable(onClick = onOpenAudioInfo),
-                shape = RoundedCornerShape(24.dp),
-                color = cs.surfaceContainerLow,
-                tonalElevation = 1.dp
+                    .weight(1f),
+                contentPadding = PaddingValues(top = 14.dp, bottom = bottomContentPadding),
+                verticalArrangement = Arrangement.spacedBy(if (isWide) 20.dp else 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                // Stats & Quick Actions (side-by-side on tablets/foldables, stacked on phones)
+                item {
+                    val statsRow: @Composable (Modifier) -> Unit = { mod ->
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            modifier = mod.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(
-                                imageVector = if (hasUsbDac) Icons.Rounded.Usb else Icons.Rounded.Headphones,
-                                contentDescription = null,
-                                tint = cs.primary,
-                                modifier = Modifier.size(18.dp)
+                            HomeStatCard(
+                                label = "TRACKS",
+                                value = "${allTracks.size}",
+                                sub = "$losslessCount Lossless",
+                                onClick = if (allTracks.isEmpty()) onScanStorage else onOpenLibrary,
+                                modifier = Modifier.weight(1f)
                             )
-                            Text("SIGNAL PATH STATUS", style = MaterialTheme.typography.labelMedium, color = cs.primary)
+                            HomeStatCard(
+                                label = "HI-RES",
+                                value = "$hiResCount",
+                                sub = "24-bit+ Masters",
+                                onClick = onOpenLibrary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            HomeStatCard(
+                                label = if (hasUsbDac) "USB DAC" else "OUTPUT",
+                                value = formatSampleRate(nativeMixerRateHz),
+                                sub = activeOut?.productName?.take(14) ?: "Speaker",
+                                onClick = onOpenAudioInfo,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("home_signal_path_card")
+                            )
                         }
-                        BitPerfectBadge(playbackState.telemetry.bitPerfectReport.status)
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        SignalStatChip("ENGINE", playbackState.telemetry.activeEngine.shortName, Modifier.weight(1f))
-                        SignalStatChip("DECODER", playbackState.telemetry.activeDecoder.shortName, Modifier.weight(1f))
-                        SignalStatChip(
-                            "DSP",
-                            if (settings.bitPerfectMode) "Bypass" else if (settings.dsp.hasActiveProcessing) "Active" else "Flat",
-                            Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-        }
 
-        // 7. Reference Test Signals
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SectionHeader(
-                    title = "Reference Signals",
-                    subtitle = "Built-in tones to verify DAC & headphones",
-                    actionLabel = "Audio Lab",
-                    onAction = onOpenAudioLab,
-                    modifier = Modifier.padding(horizontal = 20.dp)
-                )
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    ReferenceSignals.ALL.take(4).forEach { sig ->
-                        Surface(
+                    val actionsRow: @Composable (Modifier) -> Unit = { mod ->
+                        Row(
+                            modifier = mod.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            HomeActionTile(
+                                icon = Icons.Rounded.CreateNewFolder,
+                                label = "Import Folder",
+                                onClick = onImportFolder,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("home_import_folder_button")
+                            )
+                            HomeActionTile(
+                                icon = Icons.Rounded.AudioFile,
+                                label = "Open File",
+                                onClick = onImportFile,
+                                modifier = Modifier.weight(1f)
+                            )
+                            HomeActionTile(
+                                icon = Icons.Rounded.Science,
+                                label = "Audio Lab",
+                                onClick = onOpenAudioLab,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    if (isWide) {
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(20.dp))
-                                .clickable { onPlayTestSignal(sig) }
-                                .testTag("home_signal_${sig.id}"),
-                            shape = RoundedCornerShape(20.dp),
-                            color = cs.surfaceContainerLow
+                                .widthIn(max = 1120.dp)
+                                .padding(horizontal = hPad),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            statsRow(Modifier.weight(1f))
+                            actionsRow(Modifier.weight(1f))
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = hPad),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            statsRow(Modifier)
+                            actionsRow(Modifier)
+                        }
+                    }
+                }
+
+                // Active Signal Path Bento Card
+                item {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 1120.dp)
+                            .padding(horizontal = hPad)
+                            .clip(RoundedCornerShape(28.dp))
+                            .clickable(onClick = onOpenAudioInfo),
+                        shape = RoundedCornerShape(28.dp),
+                        color = cs.surfaceContainerLow,
+                        tonalElevation = 2.dp
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .background(cs.primaryContainer, CircleShape),
-                                    contentAlignment = Alignment.Center
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(
-                                        Icons.Rounded.GraphicEq,
-                                        contentDescription = "Play ${sig.title}",
-                                        tint = cs.onPrimaryContainer,
-                                        modifier = Modifier.size(20.dp)
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .background(cs.primaryContainer, CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (hasUsbDac) Icons.Rounded.Usb else Icons.Rounded.Headphones,
+                                            contentDescription = null,
+                                            tint = cs.onPrimaryContainer,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Text(
+                                        "SIGNAL PATH STATUS",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = cs.primary
                                     )
                                 }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(sig.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(sig.subtitle, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                BitPerfectBadge(playbackState.telemetry.bitPerfectReport.status)
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                SignalStatChip("ENGINE", playbackState.telemetry.activeEngine.shortName, Modifier.weight(1f))
+                                SignalStatChip("DECODER", playbackState.telemetry.activeDecoder.shortName, Modifier.weight(1f))
+                                SignalStatChip(
+                                    "DSP",
+                                    if (settings.bitPerfectMode) "Bypass" else if (settings.dsp.hasActiveProcessing) "Active" else "Flat",
+                                    Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Reference Test Signals (2-column grid on tablets/foldables)
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 1120.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        SectionHeader(
+                            title = "Reference Signals",
+                            subtitle = "Built-in studio tones to verify DAC & headphones",
+                            actionLabel = "Audio Lab",
+                            onAction = onOpenAudioLab,
+                            modifier = Modifier.padding(horizontal = hPad + 4.dp)
+                        )
+                        val signals = remember { ReferenceSignals.ALL.take(4) }
+                        if (isWide) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = hPad),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                signals.chunked(2).forEach { pair ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        pair.forEach { sig ->
+                                            ReferenceSignalCard(
+                                                sig = sig,
+                                                onClick = { onPlayTestSignal(sig) },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("home_signal_${sig.id}")
+                                            )
+                                        }
+                                        if (pair.size == 1) Spacer(Modifier.weight(1f))
+                                    }
                                 }
-                                FormatBadge("${sig.bitDepth}/${sig.sampleRateHz / 1000}k", accent = SignalCyan)
+                            }
+                        } else {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = hPad),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                signals.forEach { sig ->
+                                    ReferenceSignalCard(
+                                        sig = sig,
+                                        onClick = { onPlayTestSignal(sig) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("home_signal_${sig.id}")
+                                    )
+                                }
                             }
                         }
                     }
@@ -467,6 +356,58 @@ fun HomeScreen(
             }
         }
     }
+}
+
+@Composable
+private fun ReferenceSignalCard(
+    sig: ReferenceTestSignal,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(22.dp),
+        color = cs.surfaceContainerLow,
+        tonalElevation = 1.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .background(cs.primaryContainer, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Rounded.GraphicEq,
+                    contentDescription = "Play ${sig.title}",
+                    tint = cs.onPrimaryContainer,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    sig.title,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    sig.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            FormatBadge("${sig.bitDepth}/${sig.sampleRateHz / 1000}k", accent = SignalCyan)
+        }
     }
 }
 
@@ -480,15 +421,32 @@ private fun HomeStatCard(
 ) {
     Surface(
         modifier = modifier
-            .clip(RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(24.dp))
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 2.dp
     ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-            Text(value, style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold), color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
-            Text(sub, style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+            Text(
+                value,
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1
+            )
+            Text(
+                sub,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -502,15 +460,16 @@ private fun HomeActionTile(
 ) {
     Surface(
         modifier = modifier
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(22.dp))
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        tonalElevation = 2.dp
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 12.dp),
+                .padding(horizontal = 10.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -522,7 +481,7 @@ private fun HomeActionTile(
             )
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                 textAlign = TextAlign.Center,
                 maxLines = 2,
@@ -536,12 +495,22 @@ private fun HomeActionTile(
 private fun SignalStatChip(label: String, value: String, modifier: Modifier = Modifier) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh
     ) {
-        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-            Text(label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(value, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                value,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

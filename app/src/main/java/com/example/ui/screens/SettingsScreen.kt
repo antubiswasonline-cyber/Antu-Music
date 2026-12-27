@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -121,12 +122,14 @@ fun SettingsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .padding(horizontal = 16.dp)
+            .background(MaterialTheme.colorScheme.background),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 860.dp)
+                .padding(horizontal = 16.dp)
                 .padding(top = 16.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
@@ -141,7 +144,9 @@ fun SettingsScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f),
+                .widthIn(max = 860.dp)
+                .weight(1f)
+                .padding(horizontal = 16.dp),
             contentPadding = PaddingValues(top = 4.dp, bottom = bottomContentPadding),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -375,9 +380,13 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    AnimatedAntuLogo(size = 48.dp, isPlaying = false)
+                    AnimatedAntuLogo(size = 56.dp, isPlaying = false)
                     Column {
-                        AntuMusicWordmark(style = MaterialTheme.typography.titleLarge)
+                        AntuMusicWordmark(
+                            style = MaterialTheme.typography.headlineMedium.copy(
+                                fontWeight = FontWeight.Black
+                            )
+                        )
                         Text(
                             "High-Fidelity Multi-Engine Music Player · v${BuildConfig.VERSION_NAME}",
                             style = MaterialTheme.typography.bodySmall,

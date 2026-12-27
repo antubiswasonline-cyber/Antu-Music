@@ -12,7 +12,7 @@ import javax.microedition.khronos.opengles.GL10
 /**
  * High-FPS OpenGL ES 2.0 FFT audio spectrum analyzer renderer supporting three real-time views:
  * - BARS: GPU-batched vertical gradient bars with ambient glow, reflection & floating peak-hold caps
- * - WATERFALL: Scrolling GPU spectrogram heatmap texture with bilinear filtering & custom GLSL colormap
+ * - WATERFALL: Scrolling GPU spectrogram heatmap texture with bilinear filtering & 5-stop GLSL colormap
  * - PEAK_METER: Segmented LED-style vertical peak-hold spectrum + dedicated stereo L/R RMS/Peak ladders
  *
  * All vertex buffers and texture byte arrays are pre-allocated to keep GC pressure at zero per frame.
@@ -40,6 +40,8 @@ class OpenGlSpectrumRenderer(
     private var fpsWindowStartNs = 0L
 
     // OpenGL handles
+    @Volatile var shadersReady: Boolean = false
+        private set
     private var colorProgram = 0
     private var colorPosLoc = 0
     private var colorColLoc = 0
@@ -57,7 +59,7 @@ class OpenGlSpectrumRenderer(
     private var wfTextureDirty = true
 
     // Pre-allocated vertex buffer: 6 floats per vertex (x, y, r, g, b, a)
-    private val maxVertices = 18000
+    private val maxVertices = 28000
     private val vertexData = FloatArray(maxVertices * 6)
     private val vertexBuffer: FloatBuffer = ByteBuffer
         .allocateDirect(maxVertices * 6 * 4)
@@ -118,6 +120,7 @@ class OpenGlSpectrumRenderer(
         wfPeakLoc = GLES20.glGetUniformLocation(wfProgram, "uPeak")
 
         createWaterfallTexture()
+        shadersReady = colorProgram != 0 && wfProgram != 0
         lastFrameNs = System.nanoTime()
         fpsWindowStartNs = lastFrameNs
         fpsFrameCount = 0
@@ -159,6 +162,7 @@ class OpenGlSpectrumRenderer(
         GLES20.glClearColor(th.background[0], th.background[1], th.background[2], 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
+        if (!shadersReady) return
         vertexCount = 0
         when (viewMode) {
             SpectrumViewMode.BARS -> drawBarsMode(th)
@@ -181,17 +185,22 @@ class OpenGlSpectrumRenderer(
             val y = baselineY + maxH * (g.toFloat() / (gridSteps + 0.35f))
             addRect(-0.98f, y - lineThick * 0.5f, 0.98f, y + lineThick * 0.5f, th.grid)
         }
-        // Baseline rule
-        addRect(-0.98f, baselineY - lineThick * 0.7f, 0.98f, baselineY + lineThick * 0.7f,
-            floatArrayOf(th.grid[0], th.grid[1], th.grid[2], (th.grid[3] * 1.9f).coerceAtMost(0.4f)))
+        // Baseline rule + soft horizon aura
+        addGradRect(
+            -0.98f, baselineY, 0.98f, baselineY + 0.08f,
+            th.primary[0], th.primary[1], th.primary[2], 0.14f,
+            th.primary[0], th.primary[1], th.primary[2], 0f
+        )
+        addRect(-0.98f, baselineY - lineThick * 0.8f, 0.98f, baselineY + lineThick * 0.8f,
+            floatArrayOf(th.primary[0], th.primary[1], th.primary[2], 0.42f))
 
         val count = bandCount
         val totalW = 1.94f
         val startX = -0.97f
-        val gap = (totalW / count) * 0.24f
+        val gap = (totalW / count) * 0.28f
         val barW = (totalW - gap * (count - 1)) / count
-        val capH = (6.0f / surfaceHeight).coerceIn(0.016f, 0.045f)
-        val capGap = (5.0f / surfaceHeight).coerceIn(0.012f, 0.032f)
+        val capH = (6.5f / surfaceHeight).coerceIn(0.015f, 0.042f)
+        val capGap = (5.5f / surfaceHeight).coerceIn(0.012f, 0.030f)
 
         for (i in 0 until count) {
             val v = history.smoothed[i].coerceIn(0f, 1f)
@@ -201,23 +210,37 @@ class OpenGlSpectrumRenderer(
             val h = (v * maxH).coerceAtLeast(0.012f)
             val yTop = baselineY + h
 
-            // Soft glow bloom behind energetic bars
-            if (v > 0.14f) {
-                val pad = barW * 0.22f
-                val glowAlpha = (0.09f + 0.14f * v).coerceAtMost(0.24f)
+            // Wide ambient glow bloom behind energetic bars
+            if (v > 0.10f) {
+                val pad = barW * 0.55f
+                val glowAlpha = (0.08f + 0.18f * v).coerceAtMost(0.28f)
                 addGradRect(
-                    x0 - pad, baselineY, x1 + pad, (yTop + pad * 0.6f).coerceAtMost(0.98f),
-                    th.primary[0], th.primary[1], th.primary[2], glowAlpha * 0.25f,
+                    x0 - pad, baselineY, x1 + pad, (yTop + pad * 0.85f).coerceAtMost(0.98f),
+                    th.primary[0], th.primary[1], th.primary[2], glowAlpha * 0.20f,
                     th.tertiary[0], th.tertiary[1], th.tertiary[2], glowAlpha
                 )
             }
 
-            // Main vertical gradient bar (secondary -> primary -> tertiary)
+            // 2-stage vibrant vertical gradient bar (secondary -> primary -> peak highlight)
+            val midY = baselineY + h * 0.55f
             addGradRect(
-                x0, baselineY, x1, yTop,
-                th.secondary[0], th.secondary[1], th.secondary[2], 0.88f,
+                x0, baselineY, x1, midY,
+                th.secondary[0], th.secondary[1], th.secondary[2], 0.86f,
+                th.primary[0], th.primary[1], th.primary[2], 0.98f
+            )
+            addGradRect(
+                x0, midY, x1, yTop,
+                th.primary[0], th.primary[1], th.primary[2], 0.98f,
                 th.tertiary[0], th.tertiary[1], th.tertiary[2], 1.0f
             )
+
+            // Crisp bright crest tip
+            if (v > 0.05f) {
+                addRect(
+                    x0, (yTop - capH * 0.65f).coerceAtLeast(baselineY), x1, yTop,
+                    th.peakCap[0], th.peakCap[1], th.peakCap[2], (0.35f + 0.50f * v).coerceIn(0f, 0.9f)
+                )
+            }
 
             // Mirror reflection below baseline
             if (showReflection && v > 0.03f) {
@@ -225,7 +248,7 @@ class OpenGlSpectrumRenderer(
                 addGradRect(
                     x0, baselineY - rh - 0.01f, x1, baselineY - 0.01f,
                     th.primary[0], th.primary[1], th.primary[2], 0.0f,
-                    th.primary[0], th.primary[1], th.primary[2], 0.28f * v
+                    th.primary[0], th.primary[1], th.primary[2], 0.34f * v
                 )
             }
 
@@ -234,7 +257,7 @@ class OpenGlSpectrumRenderer(
                 val py0 = (baselineY + p * maxH + capGap).coerceAtMost(0.96f - capH)
                 addRect(
                     x0, py0, x1, py0 + capH,
-                    th.peakCap[0], th.peakCap[1], th.peakCap[2], (0.45f + 0.55f * p).coerceIn(0f, 1f)
+                    th.peakCap[0], th.peakCap[1], th.peakCap[2], (0.50f + 0.50f * p).coerceIn(0f, 1f)
                 )
             }
         }
@@ -301,13 +324,9 @@ class OpenGlSpectrumRenderer(
         GLES20.glDisableVertexAttribArray(wfPosLoc)
         GLES20.glDisableVertexAttribArray(wfUvLoc)
 
-        // Draw live frequency-axis overlay ticks + live crest bars above the waterfall
+        // Subtle horizontal separator between live crest bars and scrolling waterfall
         val lineThick = (2.2f / surfaceHeight).coerceAtLeast(0.006f)
-        val divX = listOf(-0.485f, 0f, 0.485f)
         val tickCol = floatArrayOf(th.grid[0], th.grid[1], th.grid[2], 0.22f)
-        for (tx in divX) {
-            addRect(tx - lineThick * 0.4f, wfBottom, tx + lineThick * 0.4f, wfTop, tickCol)
-        }
         addRect(wfLeft, wfTop - lineThick * 0.6f, wfRight, wfTop + lineThick * 0.6f, tickCol)
 
         // Mini live crest bar strip right above waterfall
@@ -509,20 +528,38 @@ class OpenGlSpectrumRenderer(
 
     private fun linkProgram(vsSource: String, fsSource: String): Int {
         val vs = compileShader(GLES20.GL_VERTEX_SHADER, vsSource)
+        if (vs == 0) return 0
         val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsSource)
+        if (fs == 0) {
+            GLES20.glDeleteShader(vs)
+            return 0
+        }
         val program = GLES20.glCreateProgram()
         GLES20.glAttachShader(program, vs)
         GLES20.glAttachShader(program, fs)
         GLES20.glLinkProgram(program)
+        val linkStatus = IntArray(1)
+        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
         GLES20.glDeleteShader(vs)
         GLES20.glDeleteShader(fs)
+        if (linkStatus[0] == 0) {
+            GLES20.glDeleteProgram(program)
+            return 0
+        }
         return program
     }
 
     private fun compileShader(type: Int, source: String): Int {
         val shader = GLES20.glCreateShader(type)
+        if (shader == 0) return 0
         GLES20.glShaderSource(shader, source)
         GLES20.glCompileShader(shader)
+        val compiled = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0)
+        if (compiled[0] == 0) {
+            GLES20.glDeleteShader(shader)
+            return 0
+        }
         return shader
     }
 
@@ -555,7 +592,7 @@ class OpenGlSpectrumRenderer(
             }
         """
 
-        // Studio spectrogram heatmap shader blending theme colors smoothly by dB intensity & subtle age fade
+        // Studio 5-stop spectrogram heatmap shader with subtle newest-row crest sheen & temporal fade
         const val WATERFALL_FRAGMENT_SHADER = """
             precision mediump float;
             uniform sampler2D uTex;
@@ -566,20 +603,25 @@ class OpenGlSpectrumRenderer(
             uniform vec3 uPeak;
             varying vec2 vUv;
             void main() {
-                float v = texture2D(uTex, vUv).r;
+                float raw = texture2D(uTex, vUv).r;
+                float v = pow(clamp(raw, 0.0001, 1.0), 0.88);
                 vec3 col;
-                if (v < 0.25) {
-                    col = mix(uBg, uLow, v / 0.25);
-                } else if (v < 0.58) {
-                    col = mix(uLow, uMid, (v - 0.25) / 0.33);
-                } else if (v < 0.84) {
-                    col = mix(uMid, uHigh, (v - 0.58) / 0.26);
+                if (v < 0.20) {
+                    col = mix(uBg, uLow * 0.72, v / 0.20);
+                } else if (v < 0.45) {
+                    col = mix(uLow * 0.72, uLow, (v - 0.20) / 0.25);
+                } else if (v < 0.70) {
+                    col = mix(uLow, uMid, (v - 0.45) / 0.25);
+                } else if (v < 0.88) {
+                    col = mix(uMid, uHigh, (v - 0.70) / 0.18);
                 } else {
-                    col = mix(uHigh, uPeak, (v - 0.84) / 0.16);
+                    col = mix(uHigh, uPeak, (v - 0.88) / 0.12);
                 }
+                // Highlight newest incoming row slightly for crisp temporal tracking
+                float crestBoost = 1.0 + (1.0 - smoothstep(0.0, 0.045, vUv.y)) * 0.30 * v;
                 // Gentle temporal vignette so oldest history fades smoothly into the backdrop
-                float fade = 1.0 - smoothstep(0.72, 1.0, vUv.y) * 0.55;
-                gl_FragColor = vec4(mix(uBg, col, fade), 1.0);
+                float fade = 1.0 - smoothstep(0.66, 1.0, vUv.y) * 0.62;
+                gl_FragColor = vec4(mix(uBg, clamp(col * crestBoost, 0.0, 1.0), fade), 1.0);
             }
         """
 

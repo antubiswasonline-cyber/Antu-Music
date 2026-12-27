@@ -3,7 +3,8 @@ package com.example.ui.components.gl
 import android.app.ActivityManager
 import android.content.Context
 import android.opengl.GLSurfaceView
-import androidx.compose.foundation.BorderStroke
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -23,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -48,7 +51,7 @@ import com.example.ui.theme.SignalEmerald
 import java.util.Locale
 
 /**
- * Lifecycle-aware Jetpack Compose wrapper around a hardware-accelerated OpenGL ES 2.0
+ * Lifecycle-aware Jetpack Compose wrapper around the original hardware-accelerated OpenGL ES 2.0
  * GLSurfaceView displaying real-time FFT Bars, Waterfall spectrogram, or LED Peak Meter.
  * Gracefully falls back to [LiveSpectrumCanvas] on environments without GLES 2.0 support.
  */
@@ -91,16 +94,19 @@ fun OpenGlSpectrumView(
         )
     }
 
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val renderer = remember {
         OpenGlSpectrumRenderer(
             bandCount = 40,
             historyRows = 96,
-            onFpsMeasured = onFpsUpdated
+            onFpsMeasured = onFpsUpdated?.let { cb ->
+                { fps -> mainHandler.post { cb(fps) } }
+            }
         )
     }
 
-    // Keep renderer fed with the latest FFT & stereo telemetry without recreating the GL context
-    LaunchedEffect(spectrum, peakLeftDb, peakRightDb, rmsLeftDb, rmsRightDb) {
+    // Push latest FFT & stereo telemetry directly into the renderer without coroutine lag
+    SideEffect {
         renderer.updateAudioFrame(spectrum, peakLeftDb, peakRightDb, rmsLeftDb, rmsRightDb)
     }
     LaunchedEffect(mode) {
@@ -179,29 +185,37 @@ fun OpenGlSpectrumAnalyzerPanel(
                 .fillMaxSize()
                 .padding(horizontal = if (compact) 12.dp else 16.dp, vertical = if (compact) 10.dp else 12.dp)
         ) {
-            // Header: Mode label + live FPS + sample rate / peak readout
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .padding(end = 7.dp)
+                            .width(8.dp)
+                            .height(8.dp)
+                            .clip(CircleShape)
+                            .background(if (maxPeakDb > -55f) SignalEmerald else MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+                    )
                     Text(
                         text = when (mode) {
-                            SpectrumViewMode.BARS -> "GL FFT SPECTRUM"
-                            SpectrumViewMode.WATERFALL -> "GL WATERFALL"
+                            SpectrumViewMode.BARS -> "GL 40-BAND FFT"
+                            SpectrumViewMode.WATERFALL -> "GL SPECTROGRAM"
                             SpectrumViewMode.PEAK_METER -> "GL PEAK METER"
                         },
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = JetBrainsMonoFont,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.Bold
                         ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
                     )
                     Spacer(Modifier.width(8.dp))
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                        color = MaterialTheme.colorScheme.primaryContainer
                     ) {
                         Text(
                             text = "$liveFps FPS",
@@ -209,9 +223,10 @@ fun OpenGlSpectrumAnalyzerPanel(
                                 fontFamily = JetBrainsMonoFont,
                                 fontWeight = FontWeight.Bold
                             ),
-                            color = MaterialTheme.colorScheme.primary,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
                             modifier = Modifier
-                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
                                 .testTag("gl_spectrum_fps")
                         )
                     }
@@ -223,13 +238,13 @@ fun OpenGlSpectrumAnalyzerPanel(
                         SignalCrimson
                     } else {
                         MaterialTheme.colorScheme.primary
-                    }
+                    },
+                    maxLines = 1
                 )
             }
 
             Spacer(Modifier.height(if (compact) 6.dp else 8.dp))
 
-            // GPU-accelerated OpenGL ES 2.0 Canvas
             OpenGlSpectrumView(
                 spectrum = spectrum,
                 mode = mode,
@@ -245,7 +260,6 @@ fun OpenGlSpectrumAnalyzerPanel(
                     .testTag("gl_spectrum_surface")
             )
 
-            // Crisp frequency-axis scale hint
             Spacer(Modifier.height(4.dp))
             Row(
                 modifier = Modifier
@@ -253,10 +267,26 @@ fun OpenGlSpectrumAnalyzerPanel(
                     .padding(horizontal = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("20Hz", style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont), color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
-                Text("250Hz", style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont), color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
-                Text("1kHz", style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont), color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
-                Text("6kHz", style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont), color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
+                Text(
+                    "20Hz",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                )
+                Text(
+                    "250Hz",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                )
+                Text(
+                    "1kHz",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                )
+                Text(
+                    "6kHz",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                )
                 Text(
                     if (mode == SpectrumViewMode.PEAK_METER) "L · R" else "20kHz",
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont),
@@ -266,7 +296,6 @@ fun OpenGlSpectrumAnalyzerPanel(
 
             Spacer(Modifier.height(4.dp))
 
-            // Selectable mode pill bar: Bars | Waterfall | Peak Meter (48dp touch target)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(50),

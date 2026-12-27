@@ -10,7 +10,7 @@ import kotlin.math.exp
 enum class SpectrumViewMode(val id: Int, val label: String, val shortLabel: String) {
     BARS(0, "Bars", "BARS"),
     WATERFALL(1, "Waterfall", "WF"),
-    PEAK_METER(2, "Peak Meter", "PEAK");
+    PEAK_METER(2, "Peak", "PEAK");
 
     companion object {
         fun fromId(id: Int): SpectrumViewMode =

@@ -144,6 +144,12 @@ class PlaybackController(
     private var resumeOnFocusGain = false
 
     @Volatile
+    private var interruptedBySystem = false
+
+    @Volatile
+    private var pausedByUser = false
+
+    @Volatile
     private var isDucked = false
 
     @Volatile
@@ -163,16 +169,20 @@ class PlaybackController(
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS -> {
-                resumeOnFocusGain = false
+                val shouldAutoResume = (_state.value.isPlaying || _state.value.isPreparing || resumeOnFocusGain) && !pausedByUser
+                resumeOnFocusGain = shouldAutoResume
+                interruptedBySystem = shouldAutoResume
                 hasAudioFocus = false
                 isDucked = false
-                if (_state.value.isPlaying) pause(abandonFocus = false)
+                if (_state.value.isPlaying || _state.value.isPreparing) pause(abandonFocus = false)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                val wasPlaying = _state.value.isPlaying
-                resumeOnFocusGain = wasPlaying
+                val shouldAutoResume = (_state.value.isPlaying || _state.value.isPreparing || resumeOnFocusGain) && !pausedByUser
+                resumeOnFocusGain = shouldAutoResume
+                interruptedBySystem = shouldAutoResume
+                hasAudioFocus = false
                 isDucked = false
-                if (wasPlaying) pause(abandonFocus = false)
+                if (_state.value.isPlaying || _state.value.isPreparing) pause(abandonFocus = false)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 isDucked = true
@@ -184,8 +194,9 @@ class PlaybackController(
                     isDucked = false
                     applyOutputVolume(_state.value.volume)
                 }
-                if (resumeOnFocusGain) {
+                if (resumeOnFocusGain && !pausedByUser && !_state.value.isPlaying) {
                     resumeOnFocusGain = false
+                    interruptedBySystem = false
                     resume()
                 }
             }
@@ -299,7 +310,9 @@ class PlaybackController(
         val st = _state.value
         if (st.currentTrack == null) return
         if (st.isPlaying) {
+            pausedByUser = true
             resumeOnFocusGain = false
+            interruptedBySystem = false
             pause(abandonFocus = false)
         } else {
             resume()
@@ -307,7 +320,9 @@ class PlaybackController(
     }
 
     fun pause() {
+        pausedByUser = true
         resumeOnFocusGain = false
+        interruptedBySystem = false
         pause(abandonFocus = false)
     }
 
@@ -323,13 +338,32 @@ class PlaybackController(
         notifyService()
     }
 
+    fun onAppResumed() {
+        if (!interruptedBySystem || pausedByUser) return
+        val st = _state.value
+        if (st.isPlaying || st.isPreparing || st.currentTrack == null) return
+        // Silently skip if another app/call still holds audio focus; keep flag set for next focus gain / return
+        if (!requestAudioFocus()) return
+        interruptedBySystem = false
+        resumeOnFocusGain = false
+        resumeWithFocusAlreadyHeld(st)
+    }
+
     fun resume() {
         val st = _state.value
-        val track = st.currentTrack ?: return
+        if (st.currentTrack == null) return
+        pausedByUser = false
         if (!requestAudioFocus()) {
             handlePlaybackError("Audio focus unavailable", playbackGeneration.get())
             return
         }
+        resumeOnFocusGain = false
+        interruptedBySystem = false
+        resumeWithFocusAlreadyHeld(st)
+    }
+
+    private fun resumeWithFocusAlreadyHeld(st: PlaybackState) {
+        val track = st.currentTrack ?: return
         if (activeThread == null && !usingPlatformEngine && !usingLibVlcEngine) {
             schedulePlayTrack(track, st.positionMs)
             return
@@ -364,16 +398,27 @@ class PlaybackController(
 
     fun stop() {
         val gen = playbackGeneration.incrementAndGet()
+        pausedByUser = true
         resumeOnFocusGain = false
+        interruptedBySystem = false
         isDucked = false
         val prevEngine = _state.value.telemetry.activeEngine
+        fftAnalyzer.reset()
+        _spectrum.value = FloatArray(40)
+        _waveform.value = FloatArray(128)
         _state.update {
             it.copy(
                 isPlaying = false,
                 isPreparing = false,
                 positionMs = 0L,
                 statusMessage = "Stopped",
-                telemetry = it.telemetry.copy(engineRuntimeStatus = EngineRuntimeStatus.AVAILABLE)
+                telemetry = it.telemetry.copy(
+                    engineRuntimeStatus = EngineRuntimeStatus.AVAILABLE,
+                    peakLeftDb = -96f,
+                    peakRightDb = -96f,
+                    rmsLeftDb = -96f,
+                    rmsRightDb = -96f
+                )
             )
         }
         abandonAudioFocus()
@@ -395,7 +440,20 @@ class PlaybackController(
             usingLibVlcEngine -> libVlcEngine.seekTo(clamped)
             else -> seekTargetMs.set(clamped)
         }
-        _state.update { it.copy(positionMs = clamped) }
+        fftAnalyzer.reset()
+        _spectrum.value = FloatArray(40)
+        _waveform.value = FloatArray(128)
+        _state.update {
+            it.copy(
+                positionMs = clamped,
+                telemetry = it.telemetry.copy(
+                    peakLeftDb = -96f,
+                    peakRightDb = -96f,
+                    rmsLeftDb = -96f,
+                    rmsRightDb = -96f
+                )
+            )
+        }
         notifyService()
     }
 
@@ -533,7 +591,9 @@ class PlaybackController(
      */
     private fun schedulePlayTrack(track: AudioTrackItem, startPositionMs: Long) {
         val gen = playbackGeneration.incrementAndGet()
+        pausedByUser = false
         resumeOnFocusGain = false
+        interruptedBySystem = false
         // Signal any running PCM thread to abort immediately before the queued switch runs
         activeStopSignal?.set(true)
         scope.launch(pipelineDispatcher) {
@@ -913,6 +973,7 @@ class PlaybackController(
                 dspProcessor.configure(s.dsp, outputRateHz)
                 dspProcessor.resetState()
                 resampler.reset()
+                fftAnalyzer.reset()
 
                 if (startPosMs > 0L) {
                     decoder.seekTo(startPosMs)
@@ -1005,6 +1066,7 @@ class PlaybackController(
                     if (seekReq >= 0L) {
                         decoder.seekTo(seekReq)
                         resampler.reset()
+                        fftAnalyzer.reset()
                         engine.flush()
                         playedFrames = (seekReq * outputRateHz) / 1000L
                         lastKnownPosMs = seekReq
@@ -1067,7 +1129,7 @@ class PlaybackController(
                         bitPerfectBypass = liveSettings.bitPerfectMode
                     )
 
-                    fftAnalyzer.pushStereo(pcmBuf, pcmFrames)
+                    fftAnalyzer.pushStereo(pcmBuf, pcmFrames, meters)
                     val written = engine.writeStereoFloat(pcmBuf, pcmFrames)
                     if (written < 0) {
                         if (!isCancelled()) {
@@ -1087,7 +1149,7 @@ class PlaybackController(
                     playedFrames += written
 
                     val now = System.currentTimeMillis()
-                    if (now - lastUiUpdate > 120L) {
+                    if (now - lastUiUpdate > 100L) {
                         lastUiUpdate = now
                         val posMs = (playedFrames * 1000L) / outputRateHz
                         lastKnownPosMs = posMs
@@ -1098,12 +1160,7 @@ class PlaybackController(
                                 positionMs = clampedPos,
                                 telemetry = st.telemetry.copy(
                                     underrunCount = underruns,
-                                    dspActive = !liveSettings.bitPerfectMode && liveSettings.dsp.hasActiveProcessing,
-                                    peakLeftDb = meters.peakLeftDb,
-                                    peakRightDb = meters.peakRightDb,
-                                    rmsLeftDb = meters.rmsLeftDb,
-                                    rmsRightDb = meters.rmsRightDb,
-                                    clippedSamples = meters.clippedSamples
+                                    dspActive = !liveSettings.bitPerfectMode && liveSettings.dsp.hasActiveProcessing
                                 )
                             )
                         }
@@ -1240,8 +1297,9 @@ class PlaybackController(
     }
 
     /**
-     * Idle-aware telemetry ticker: polls at ~40 Hz during active playback or visual decay,
-     * and backs off to a low-power 150 ms sleep when paused/stopped to save CPU & battery.
+     * Audio-synced telemetry ticker: publishes spectrum, waveform, and stereo dB meters together
+     * from the exact same latency-compensated frame at ~60 Hz during active playback, and backs
+     * off to a low-power 150 ms sleep when paused/stopped.
      */
     private fun startTelemetryTicker() {
         meterTickerJob?.cancel()
@@ -1255,30 +1313,87 @@ class PlaybackController(
                         usingPlatformEngine -> {
                             val pos = platformEngine.getCurrentPositionMs()
                             val clamped = if (st.durationMs > 0L) pos.coerceIn(0L, st.durationMs) else pos
-                            _state.update { it.copy(positionMs = clamped) }
                             fftAnalyzer.decay()
+                            _spectrum.value = fftAnalyzer.snapshotSpectrum()
+                            _waveform.value = fftAnalyzer.snapshotWaveform()
+                            _state.update {
+                                it.copy(
+                                    positionMs = clamped,
+                                    telemetry = it.telemetry.copy(
+                                        peakLeftDb = -96f,
+                                        peakRightDb = -96f,
+                                        rmsLeftDb = -96f,
+                                        rmsRightDb = -96f
+                                    )
+                                )
+                            }
                         }
                         usingLibVlcEngine -> {
                             val pos = libVlcEngine.getCurrentPositionMs()
                             val dur = libVlcEngine.getDurationMs()
+                            fftAnalyzer.decay()
+                            _spectrum.value = fftAnalyzer.snapshotSpectrum()
+                            _waveform.value = fftAnalyzer.snapshotWaveform()
                             _state.update { cur ->
                                 val effectiveDur = if (dur > 0L) dur else cur.durationMs
                                 val clamped = if (effectiveDur > 0L) pos.coerceIn(0L, effectiveDur) else pos
-                                cur.copy(positionMs = clamped, durationMs = effectiveDur)
+                                cur.copy(
+                                    positionMs = clamped,
+                                    durationMs = effectiveDur,
+                                    telemetry = cur.telemetry.copy(
+                                        peakLeftDb = -96f,
+                                        peakRightDb = -96f,
+                                        rmsLeftDb = -96f,
+                                        rmsRightDb = -96f
+                                    )
+                                )
                             }
-                            fftAnalyzer.decay()
                         }
-                        else -> Unit // PCM pipeline pushes live FFT frames directly
+                        else -> {
+                            val m = fftAnalyzer.snapshotMeters()
+                            _spectrum.value = fftAnalyzer.snapshotSpectrum()
+                            _waveform.value = fftAnalyzer.snapshotWaveform()
+                            _state.update { cur ->
+                                cur.copy(
+                                    telemetry = cur.telemetry.copy(
+                                        peakLeftDb = m.peakLeftDb,
+                                        peakRightDb = m.peakRightDb,
+                                        rmsLeftDb = m.rmsLeftDb,
+                                        rmsRightDb = m.rmsRightDb,
+                                        clippedSamples = m.clippedSamples
+                                    )
+                                )
+                            }
+                        }
                     }
-                    _spectrum.value = fftAnalyzer.snapshotSpectrum()
-                    _waveform.value = fftAnalyzer.snapshotWaveform()
                     delay(24)
                 } else if (decayFrames > 0) {
                     decayFrames--
                     fftAnalyzer.decay()
                     _spectrum.value = fftAnalyzer.snapshotSpectrum()
                     _waveform.value = fftAnalyzer.snapshotWaveform()
-                    delay(32)
+                    _state.update { cur ->
+                        val tel = cur.telemetry
+                        val nextPl = if (tel.peakLeftDb <= -95f) -96f else (tel.peakLeftDb - 4.5f).coerceAtLeast(-96f)
+                        val nextPr = if (tel.peakRightDb <= -95f) -96f else (tel.peakRightDb - 4.5f).coerceAtLeast(-96f)
+                        val nextRl = if (tel.rmsLeftDb <= -95f) -96f else (tel.rmsLeftDb - 4.5f).coerceAtLeast(-96f)
+                        val nextRr = if (tel.rmsRightDb <= -95f) -96f else (tel.rmsRightDb - 4.5f).coerceAtLeast(-96f)
+                        if (nextPl == tel.peakLeftDb && nextPr == tel.peakRightDb &&
+                            nextRl == tel.rmsLeftDb && nextRr == tel.rmsRightDb
+                        ) {
+                            cur
+                        } else {
+                            cur.copy(
+                                telemetry = tel.copy(
+                                    peakLeftDb = nextPl,
+                                    peakRightDb = nextPr,
+                                    rmsLeftDb = nextRl,
+                                    rmsRightDb = nextRr
+                                )
+                            )
+                        }
+                    }
+                    delay(28)
                 } else {
                     delay(150)
                 }

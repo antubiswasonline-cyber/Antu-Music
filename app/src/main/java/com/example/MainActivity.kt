@@ -12,6 +12,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -19,6 +20,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -124,6 +126,11 @@ class MainActivity : ComponentActivity() {
                 AntuAudioRoot(viewModel = viewModel)
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.playback.onAppResumed()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -303,7 +310,12 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                 }
 
                 Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-                    when (selectedTab) {
+                    AnimatedContent(
+                        targetState = selectedTab,
+                        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(110)) },
+                        label = "root_tab_transition"
+                    ) { activeTab ->
+                    when (activeTab) {
                         AppTab.HOME -> HomeScreen(
                             settings = settings,
                             playbackState = playbackState,
@@ -413,6 +425,7 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                             onScanStorage = requestScan,
                             bottomContentPadding = bottomListPadding
                         )
+                    }
                     }
 
                     if (!showNowPlaying) {

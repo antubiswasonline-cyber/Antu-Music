@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -62,6 +63,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -93,54 +95,57 @@ import java.util.Locale
 @Composable
 fun AnimatedAntuText(
     text: String = "Antu",
-    style: TextStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.ExtraBold),
+    style: TextStyle = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Black),
     modifier: Modifier = Modifier
 ) {
     val cs = MaterialTheme.colorScheme
     val infiniteTransition = rememberInfiniteTransition(label = "antu_color_flow")
     val shift by infiniteTransition.animateFloat(
         initialValue = 0f,
-        targetValue = 1200f,
+        targetValue = 1400f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4000, easing = LinearEasing),
+            animation = tween(durationMillis = 3600, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "antu_gradient_shift"
     )
 
-    val highlight = lerp(cs.primary, cs.onPrimaryContainer, 0.42f)
-    val gradientColors = listOf(
-        cs.primary,
-        cs.secondary,
-        cs.tertiary,
-        highlight,
-        cs.primary
-    )
+    val highlight = remember(cs.primary, cs.onPrimaryContainer) {
+        lerp(cs.primary, cs.onPrimaryContainer, 0.52f)
+    }
+    val gradientColors = remember(cs.primary, cs.secondary, cs.tertiary, highlight) {
+        listOf(cs.primary, cs.tertiary, highlight, cs.secondary, cs.primary)
+    }
 
     val brush = Brush.linearGradient(
         colors = gradientColors,
         start = Offset(shift, 0f),
-        end = Offset(shift + 520f, 140f)
+        end = Offset(shift + 580f, 150f)
     )
 
     Text(
         text = text,
         style = style.copy(
-            fontWeight = FontWeight.ExtraBold,
+            fontWeight = FontWeight.Black,
             brush = brush
         ),
         maxLines = 1,
+        softWrap = false,
         modifier = modifier
     )
 }
 
 /**
- * Bilingual animated brand wordmark smoothly alternating between bold theme-adaptive
+ * Bilingual animated brand wordmark smoothly alternating between bold, large theme-adaptive
  * English ("ANTU MUSIC") and Bangla ("অন্তু").
  */
 @Composable
 fun AntuMusicWordmark(
-    style: TextStyle = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.ExtraBold),
+    style: TextStyle = MaterialTheme.typography.headlineMedium.copy(
+        fontWeight = FontWeight.Black,
+        fontSize = 28.sp,
+        letterSpacing = (-0.6).sp
+    ),
     contentAlignment: Alignment = Alignment.CenterStart,
     modifier: Modifier = Modifier
 ) {
@@ -153,24 +158,30 @@ fun AntuMusicWordmark(
         }
     }
 
+    val baseSp = if (style.fontSize.isSp) style.fontSize.value else 28f
+    val fixedSlotHeight = with(LocalDensity.current) { (baseSp * 1.56f).sp.toDp() }
+
     AnimatedContent(
         targetState = showBangla,
         transitionSpec = {
-            (slideInVertically(
+            ((slideInVertically(
                 animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing)
             ) { fullHeight -> fullHeight / 2 } + fadeIn(tween(420))) togetherWith
                 (slideOutVertically(
                     animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing)
-                ) { fullHeight -> -fullHeight / 2 } + fadeOut(tween(320)))
+                ) { fullHeight -> -fullHeight / 2 } + fadeOut(tween(320))))
+                .using(SizeTransform(clip = false))
         },
         contentAlignment = contentAlignment,
         label = "antu_bilingual_wordmark",
-        modifier = modifier
+        modifier = modifier.height(fixedSlotHeight)
     ) { isBangla ->
         AnimatedAntuText(
             text = if (isBangla) "অন্তু" else "ANTU MUSIC",
             style = style.copy(
-                fontWeight = FontWeight.ExtraBold,
+                fontWeight = FontWeight.Black,
+                fontSize = (if (isBangla) baseSp * 1.16f else baseSp).sp,
+                lineHeight = (baseSp * 1.28f).sp,
                 letterSpacing = if (isBangla) 0.sp else style.letterSpacing
             )
         )
@@ -887,25 +898,44 @@ fun LiveWaveformCanvas(
         // Mirrored translucent area fill
         drawPath(path = fillPath, brush = fillBrush)
 
+        // Subtle inverted harmonic shadow trace for extra studio depth
+        val shadowPath = Path()
+        var spx = 0f
+        var spy = midY + firstSample * amp * 0.42f
+        shadowPath.moveTo(spx, spy)
+        for (idx in 1 until samples.size) {
+            val s = samples[idx].coerceIn(-1f, 1f)
+            val cx = idx * stepX
+            val cy = midY + s * amp * 0.42f
+            shadowPath.quadraticTo(spx, spy, (spx + cx) * 0.5f, (spy + cy) * 0.5f)
+            spx = cx
+            spy = cy
+        }
+        drawPath(
+            path = shadowPath,
+            color = (if (isDynamic) cs.tertiary else cs.secondary).copy(alpha = 0.22f),
+            style = Stroke(width = 1.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+
         // Outer wide phosphor bloom
         drawPath(
             path = path,
             brush = gradientBrush,
-            alpha = 0.14f,
-            style = Stroke(width = if (showReticle) 9.dp.toPx() else 6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+            alpha = 0.16f,
+            style = Stroke(width = if (showReticle) 11.dp.toPx() else 7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
         )
         // Mid phosphor glow
         drawPath(
             path = path,
             brush = gradientBrush,
-            alpha = 0.30f,
-            style = Stroke(width = if (showReticle) 4.4.dp.toPx() else 3.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+            alpha = 0.34f,
+            style = Stroke(width = if (showReticle) 5.dp.toPx() else 3.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
         )
         // Razor-sharp core trace
         drawPath(
             path = path,
             brush = gradientBrush,
-            style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+            style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
         )
 
         // Live peak-amplitude marker dots on full-height scopes
@@ -913,14 +943,14 @@ fun LiveWaveformCanvas(
             if (maxVal > 0.08f) {
                 val px = maxIdx * stepX
                 val py = midY - maxVal * amp
-                drawCircle(color = cs.primary.copy(alpha = 0.28f), radius = 8.dp.toPx(), center = Offset(px, py))
-                drawCircle(color = lerp(cs.primary, cs.onSurface, 0.35f), radius = 3.2.dp.toPx(), center = Offset(px, py))
+                drawCircle(color = cs.primary.copy(alpha = 0.30f), radius = 9.dp.toPx(), center = Offset(px, py))
+                drawCircle(color = lerp(cs.primary, cs.onSurface, 0.42f), radius = 3.5.dp.toPx(), center = Offset(px, py))
             }
             if (minVal < -0.08f) {
                 val nx = minIdx * stepX
                 val ny = midY - minVal * amp
-                drawCircle(color = (if (isDynamic) cs.secondary else cs.primary).copy(alpha = 0.28f), radius = 8.dp.toPx(), center = Offset(nx, ny))
-                drawCircle(color = lerp(if (isDynamic) cs.secondary else cs.primary, cs.onSurface, 0.35f), radius = 3.2.dp.toPx(), center = Offset(nx, ny))
+                drawCircle(color = (if (isDynamic) cs.secondary else cs.primary).copy(alpha = 0.30f), radius = 9.dp.toPx(), center = Offset(nx, ny))
+                drawCircle(color = lerp(if (isDynamic) cs.secondary else cs.primary, cs.onSurface, 0.42f), radius = 3.5.dp.toPx(), center = Offset(nx, ny))
             }
         }
     }
@@ -982,48 +1012,59 @@ fun LiveRadialVisualizerCanvas(
         val baseInnerR = maxRadius * (0.44f + bassEnergy * 0.055f)
         val barMaxLen = maxRadius * 0.48f
 
-        // Ambient radial glow behind the disc
+        // Ambient layered radial glow behind the disc driven by sub-bass energy
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    midColor.copy(alpha = 0.24f + bassEnergy * 0.16f),
-                    midColor.copy(alpha = 0.05f),
+                    midColor.copy(alpha = 0.30f + bassEnergy * 0.24f),
+                    outerColor.copy(alpha = 0.10f + bassEnergy * 0.08f),
                     Color.Transparent
                 ),
                 center = center,
-                radius = maxRadius * 1.08f
+                radius = maxRadius * 1.15f
             ),
-            radius = maxRadius * 1.08f,
+            radius = maxRadius * 1.15f,
             center = center
         )
 
-        // Subtle rotating harmonic outer dashed ring
-        val ringR = baseInnerR + barMaxLen * 0.92f
+        // Dual counter-rotating harmonic orbital dashed rings
+        val outerRingR = baseInnerR + barMaxLen * 0.96f
+        val innerOrbitR = baseInnerR * 0.72f
         val ringPath = Path()
-        val ringSteps = 48
+        val innerRingPath = Path()
+        val ringSteps = 64
         for (i in 0..ringSteps) {
             val rad = Math.toRadians((haloAngle + i * (360.0 / ringSteps)))
-            val rx = center.x + (kotlin.math.cos(rad) * ringR).toFloat()
-            val ry = center.y + (kotlin.math.sin(rad) * ringR).toFloat()
+            val rx = center.x + (kotlin.math.cos(rad) * outerRingR).toFloat()
+            val ry = center.y + (kotlin.math.sin(rad) * outerRingR).toFloat()
             if (i == 0) ringPath.moveTo(rx, ry) else ringPath.lineTo(rx, ry)
+
+            val irad = Math.toRadians((-haloAngle * 1.4f + i * (360.0 / ringSteps)))
+            val irx = center.x + (kotlin.math.cos(irad) * innerOrbitR).toFloat()
+            val iry = center.y + (kotlin.math.sin(irad) * innerOrbitR).toFloat()
+            if (i == 0) innerRingPath.moveTo(irx, iry) else innerRingPath.lineTo(irx, iry)
         }
         drawPath(
             path = ringPath,
-            color = cs.onSurface.copy(alpha = 0.12f),
+            color = outerColor.copy(alpha = 0.20f + bassEnergy * 0.16f),
+            style = Stroke(width = 1.2.dp.toPx(), pathEffect = dashEffect)
+        )
+        drawPath(
+            path = innerRingPath,
+            color = midColor.copy(alpha = 0.22f),
             style = Stroke(width = 1.dp.toPx(), pathEffect = dashEffect)
         )
 
-        // 360-degree radial FFT bars (mirrored smoothly around full circle)
-        val totalBars = 48
+        // 64-bar 360-degree radial FFT spectrum (symmetrically mirrored for balanced organic stereo field)
+        val totalBars = 64
         val srcCount = smoothed.size.coerceAtLeast(1)
-        val barStrokeW = (minDim * 0.014f).coerceIn(2.dp.toPx(), 5.5.dp.toPx())
+        val barStrokeW = (minDim * 0.0115f).coerceIn(1.8.dp.toPx(), 4.8.dp.toPx())
         val sweepBrush = Brush.sweepGradient(
-            colors = listOf(outerColor, midColor, innerColor, midColor, outerColor),
+            colors = listOf(outerColor, midColor, innerColor, outerColor, midColor, outerColor),
             center = center
         )
 
         for (i in 0 until totalBars) {
-            // Symmetrical mirror fold so left/right halves balance organically
             val mirrored = if (i < totalBars / 2) i else (totalBars - 1 - i)
             val srcIdx = ((mirrored.toFloat() / (totalBars / 2)) * srcCount).toInt().coerceIn(0, srcCount - 1)
             val v = smoothed[srcIdx].coerceIn(0f, 1f)
@@ -1034,21 +1075,32 @@ fun LiveRadialVisualizerCanvas(
             val cosA = kotlin.math.cos(angleRad).toFloat()
             val sinA = kotlin.math.sin(angleRad).toFloat()
 
-            val barLen = (v * barMaxLen * 0.90f).coerceAtLeast(3.dp.toPx())
+            val barLen = (v * barMaxLen * 0.92f).coerceAtLeast(3.dp.toPx())
             val startOff = Offset(center.x + cosA * baseInnerR, center.y + sinA * baseInnerR)
             val endOff = Offset(center.x + cosA * (baseInnerR + barLen), center.y + sinA * (baseInnerR + barLen))
 
-            // Subtle inward ghost tick
-            val innerTick = (v * baseInnerR * 0.16f).coerceAtLeast(1.5.dp.toPx())
+            // Inward harmonic ghost tick
+            val innerTick = (v * baseInnerR * 0.20f).coerceAtLeast(1.8.dp.toPx())
             drawLine(
-                color = midColor.copy(alpha = 0.24f),
+                color = midColor.copy(alpha = 0.28f),
                 start = Offset(center.x + cosA * (baseInnerR - innerTick), center.y + sinA * (baseInnerR - innerTick)),
                 end = startOff,
                 strokeWidth = barStrokeW * 0.65f,
                 cap = StrokeCap.Round
             )
 
-            // Main radial bar
+            // Soft glow halo on energetic bars
+            if (v > 0.22f) {
+                drawLine(
+                    color = midColor.copy(alpha = 0.16f + 0.14f * v),
+                    start = startOff,
+                    end = endOff,
+                    strokeWidth = barStrokeW * 2.1f,
+                    cap = StrokeCap.Round
+                )
+            }
+
+            // Crisp main radial bar
             drawLine(
                 brush = sweepBrush,
                 start = startOff,
@@ -1058,11 +1110,11 @@ fun LiveRadialVisualizerCanvas(
             )
 
             // Orbiting peak-hold dot
-            if (p > 0.06f) {
-                val dotR = baseInnerR + p * barMaxLen * 0.90f + 5.dp.toPx()
+            if (p > 0.05f) {
+                val dotR = baseInnerR + p * barMaxLen * 0.92f + 6.dp.toPx()
                 drawCircle(
-                    color = lerp(outerColor, cs.onSurface, 0.30f).copy(alpha = (0.40f + 0.60f * p).coerceIn(0f, 1f)),
-                    radius = (barStrokeW * 0.42f).coerceAtLeast(1.8.dp.toPx()),
+                    color = lerp(outerColor, cs.onSurface, 0.35f).copy(alpha = (0.45f + 0.55f * p).coerceIn(0f, 1f)),
+                    radius = (barStrokeW * 0.48f).coerceAtLeast(1.8.dp.toPx()),
                     center = Offset(center.x + cosA * dotR, center.y + sinA * dotR)
                 )
             }
@@ -1071,11 +1123,11 @@ fun LiveRadialVisualizerCanvas(
         // Waveform-reactive inner contour loop
         if (waveform.size >= 8) {
             val wavePath = Path()
-            val loopPoints = 64
+            val loopPoints = 72
             for (i in 0..loopPoints) {
                 val idx = ((i % loopPoints).toFloat() / loopPoints * waveform.size).toInt().coerceIn(0, waveform.lastIndex)
                 val s = waveform[idx].coerceIn(-1f, 1f)
-                val r = baseInnerR * (0.82f + s * 0.14f)
+                val r = baseInnerR * (0.82f + s * 0.16f)
                 val rad = Math.toRadians((i.toDouble() / loopPoints) * 360.0)
                 val wx = center.x + (kotlin.math.cos(rad) * r).toFloat()
                 val wy = center.y + (kotlin.math.sin(rad) * r).toFloat()
@@ -1084,13 +1136,13 @@ fun LiveRadialVisualizerCanvas(
             wavePath.close()
             drawPath(
                 path = wavePath,
-                color = midColor.copy(alpha = 0.25f),
-                style = Stroke(width = 4.dp.toPx(), join = StrokeJoin.Round)
+                color = midColor.copy(alpha = 0.28f),
+                style = Stroke(width = 4.6.dp.toPx(), join = StrokeJoin.Round)
             )
             drawPath(
                 path = wavePath,
-                color = lerp(midColor, cs.onSurface, 0.32f),
-                style = Stroke(width = 1.6.dp.toPx(), join = StrokeJoin.Round)
+                color = lerp(midColor, cs.onSurface, 0.36f),
+                style = Stroke(width = 1.8.dp.toPx(), join = StrokeJoin.Round)
             )
         }
 
