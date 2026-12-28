@@ -1,5 +1,16 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,10 +35,14 @@ import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -37,14 +52,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.core.model.AudioTrackItem
 import com.example.core.model.OutputDeviceInfo
 import com.example.core.model.OutputRouteType
@@ -79,6 +98,9 @@ fun HomeScreen(
     onOpenLibrary: () -> Unit,
     onPlayTrack: (List<AudioTrackItem>, Int) -> Unit,
     onPlayTestSignal: (ReferenceTestSignal) -> Unit,
+    isScanning: Boolean = false,
+    scannedCount: Int = 0,
+    scanTotalCount: Int = 0,
     bottomContentPadding: Dp = 16.dp
 ) {
     val hiResCount = remember(allTracks) { allTracks.count { it.isHiRes } }
@@ -102,7 +124,7 @@ fun HomeScreen(
         val logoSize = if (isWide) 54.dp else if (isNarrow) 44.dp else 48.dp
 
         Column(modifier = Modifier.fillMaxSize()) {
-            // 1. Pinned Bold Material You Brand Header (opaque backing, no Info icon)
+            // 1. Pinned Bold Material You Brand Header (no Info icon)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 color = cs.background,
@@ -113,7 +135,12 @@ fun HomeScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .widthIn(max = 1120.dp)
-                            .padding(horizontal = hPad + 4.dp, vertical = if (isWide) 16.dp else 14.dp),
+                            .padding(
+                                start = hPad + 4.dp,
+                                end = hPad + 4.dp,
+                                top = if (isWide) 14.dp else 12.dp,
+                                bottom = if (isWide) 14.dp else 12.dp
+                            ),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         AnimatedAntuLogo(size = logoSize, isPlaying = playbackState.isPlaying)
@@ -126,10 +153,21 @@ fun HomeScreen(
                             ),
                             modifier = Modifier.weight(1f)
                         )
+                        Spacer(Modifier.width(8.dp))
+                        ScanLibraryTopBarButton(
+                            isScanning = isScanning,
+                            onClick = onScanStorage
+                        )
                     }
                     HorizontalDivider(
                         thickness = 0.5.dp,
                         color = cs.outlineVariant.copy(alpha = 0.30f)
+                    )
+                    ScanningStatusBanner(
+                        isScanning = isScanning,
+                        scannedCount = scannedCount,
+                        totalCount = scanTotalCount,
+                        horizontalPadding = hPad
                     )
                 }
             }
@@ -514,3 +552,172 @@ private fun SignalStatChip(label: String, value: String, modifier: Modifier = Mo
         }
     }
 }
+
+@Composable
+private fun ScanLibraryTopBarButton(
+    isScanning: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val cs = MaterialTheme.colorScheme
+    val contentDesc = stringResource(
+        if (isScanning) R.string.scanning_local_music else R.string.scan_local_music
+    )
+    IconButton(
+        onClick = onClick,
+        enabled = !isScanning,
+        modifier = modifier.testTag("home_scan_button")
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .background(
+                    color = if (isScanning) cs.primaryContainer else cs.surfaceContainerHigh,
+                    shape = CircleShape
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (isScanning) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(34.dp),
+                    strokeWidth = 2.dp,
+                    color = cs.primary,
+                    trackColor = cs.primary.copy(alpha = 0.18f)
+                )
+                SpinningRefreshIcon(
+                    tint = cs.onPrimaryContainer,
+                    contentDescription = contentDesc
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = contentDesc,
+                    tint = cs.onSurface,
+                    modifier = Modifier.size(21.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpinningRefreshIcon(
+    tint: Color,
+    contentDescription: String
+) {
+    val transition = rememberInfiniteTransition(label = "scan_refresh_spin")
+    val angle by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "scan_refresh_angle"
+    )
+    Icon(
+        imageVector = Icons.Rounded.Refresh,
+        contentDescription = contentDescription,
+        tint = tint,
+        modifier = Modifier
+            .size(18.dp)
+            .rotate(angle)
+    )
+}
+
+@Composable
+private fun ScanningStatusBanner(
+    isScanning: Boolean,
+    scannedCount: Int,
+    totalCount: Int,
+    horizontalPadding: Dp
+) {
+    val cs = MaterialTheme.colorScheme
+    AnimatedVisibility(
+        visible = isScanning,
+        enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+        exit = fadeOut(tween(160)) + shrinkVertically(tween(200))
+    ) {
+        val statusText = if (totalCount > 0) {
+            stringResource(R.string.scanning_local_music_progress, scannedCount, totalCount)
+        } else {
+            stringResource(R.string.scanning_local_music)
+        }
+        val fraction = if (totalCount > 0) {
+            (scannedCount.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 1120.dp)
+                .padding(horizontal = horizontalPadding, vertical = 8.dp)
+                .testTag("home_scanning_banner"),
+            shape = RoundedCornerShape(16.dp),
+            color = cs.primaryContainer.copy(alpha = 0.72f),
+            tonalElevation = 1.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = cs.primary
+                        )
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = cs.onPrimaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (totalCount > 0) {
+                        Text(
+                            text = "${(fraction * 100).toInt()}%",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = cs.primary
+                        )
+                    }
+                }
+                if (totalCount > 0) {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(50)),
+                        color = cs.primary,
+                        trackColor = cs.primary.copy(alpha = 0.18f)
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(50)),
+                        color = cs.primary,
+                        trackColor = cs.primary.copy(alpha = 0.18f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+

@@ -1,10 +1,12 @@
 package com.example
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -65,8 +67,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
@@ -75,6 +79,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -95,6 +100,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.audio.service.AntuPlaybackService
 import com.example.ui.components.MiniPlayer
 import com.example.ui.screens.AudioInfoSheet
 import com.example.ui.screens.AudioLabScreen
@@ -106,6 +112,7 @@ import com.example.ui.screens.SettingsScreen
 import com.example.ui.state.AppTab
 import com.example.ui.state.MainViewModel
 import com.example.ui.theme.AntuAudioTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -130,7 +137,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        viewModel.playback.onAppResumed()
+        viewModel.playback.onAppForegrounded()
+        if (viewModel.playbackState.value.currentTrack != null) {
+            AntuPlaybackService.startOrUpdate(this, allowStartFromBackground = true)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -172,9 +182,12 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val sortOrder by viewModel.sortOrder.collectAsStateWithLifecycle()
     val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
+    val scannedCount by viewModel.scannedCount.collectAsStateWithLifecycle()
+    val scanTotalCount by viewModel.scanTotalCount.collectAsStateWithLifecycle()
     val bannerMessage by viewModel.bannerMessage.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val uiScope = rememberCoroutineScope()
 
     LaunchedEffect(bannerMessage) {
         bannerMessage?.let { msg ->
@@ -202,32 +215,54 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
         else folderPicker.launch(null)
     }
 
-    // Optional notification permission for foreground media controls on API 33+,
-    // requested when playback begins; immediately refreshes notification on grant.
+    // Optional notification permission for system media controls on API 33+
     val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted && playbackState.currentTrack != null) {
-            com.example.audio.service.AntuPlaybackService.ensureStartedOrRefreshed(
-                context,
-                startForeground = playbackState.isPlaying || playbackState.isPreparing
-            )
+        if (granted && viewModel.playbackState.value.currentTrack != null) {
+            AntuPlaybackService.startOrUpdate(context, allowStartFromBackground = true)
+        } else if (!granted) {
+            uiScope.launch {
+                val res = snackbarHostState.showSnackbar(
+                    message = "Enable notifications to show media controls",
+                    actionLabel = "Settings",
+                    duration = SnackbarDuration.Long
+                )
+                if (res == SnackbarResult.ActionPerformed) {
+                    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                    }
+                    runCatching { context.startActivity(intent) }
+                }
+            }
         }
     }
     var notifPromptedThisSession by rememberSaveable { mutableStateOf(false) }
+    var notifBlockedHintShown by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(playbackState.isPlaying, playbackState.currentTrack?.id) {
-        val activeTrack = playbackState.currentTrack
-        if (activeTrack != null && (playbackState.isPlaying || playbackState.isPreparing)) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) {
-                if (!notifPromptedThisSession) {
-                    notifPromptedThisSession = true
-                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        if (playbackState.currentTrack != null && (playbackState.isPlaying || playbackState.isPreparing)) {
+            val nm = context.getSystemService(NotificationManager::class.java)
+            val hasNotifPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            if (hasNotifPerm) {
+                AntuPlaybackService.startOrUpdate(context, allowStartFromBackground = true)
+                val channelBlocked = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    nm?.getNotificationChannel(AntuPlaybackService.CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE
+                if ((nm?.areNotificationsEnabled() == false || channelBlocked) && !notifBlockedHintShown) {
+                    notifBlockedHintShown = true
+                    val res = snackbarHostState.showSnackbar(
+                        message = "Media notifications are blocked in system settings",
+                        actionLabel = "Open",
+                        duration = SnackbarDuration.Long
+                    )
+                    if (res == SnackbarResult.ActionPerformed) {
+                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                        }
+                        runCatching { context.startActivity(intent) }
+                    }
                 }
-            } else {
-                com.example.audio.service.AntuPlaybackService.ensureStartedOrRefreshed(
-                    context,
-                    startForeground = true
-                )
+            } else if (!notifPromptedThisSession) {
+                notifPromptedThisSession = true
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
     }
@@ -333,6 +368,9 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                             onOpenLibrary = { viewModel.selectTab(AppTab.LIBRARY) },
                             onPlayTrack = viewModel::playTrackList,
                             onPlayTestSignal = viewModel::playTestSignal,
+                            isScanning = isScanning,
+                            scannedCount = scannedCount,
+                            scanTotalCount = scanTotalCount,
                             bottomContentPadding = bottomListPadding
                         )
                         AppTab.LIBRARY -> LibraryScreen(
@@ -388,6 +426,7 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                                 onPlayTestSignal = viewModel::playTestSignal,
                                 spectrumViewMode = settings.spectrumViewMode,
                                 onSpectrumViewModeChange = viewModel::setSpectrumViewMode,
+                                suspendGlSurface = showNowPlaying,
                                 gestureControlsEnabled = settings.gestureControlsEnabled,
                                 bottomContentPadding = bottomListPadding
                             )

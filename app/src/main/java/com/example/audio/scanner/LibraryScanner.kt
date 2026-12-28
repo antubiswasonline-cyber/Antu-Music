@@ -23,7 +23,10 @@ object LibraryScanner {
         "mod", "xm", "s3m", "it", "mptm", "mtm", "stm", "669", "med", "okt", "umx"
     )
 
-    suspend fun scanMediaStore(context: Context): List<TrackEntity> = withContext(Dispatchers.IO) {
+    suspend fun scanMediaStore(
+        context: Context,
+        onProgress: (scanned: Int, total: Int) -> Unit = { _, _ -> }
+    ): List<TrackEntity> = withContext(Dispatchers.IO) {
         val results = mutableListOf<TrackEntity>()
         val projection = arrayOf(
             MediaStore.Audio.Media._ID,
@@ -63,6 +66,10 @@ object LibraryScanner {
                 val addedCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
                 val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
 
+                val totalCount = cursor.count.coerceAtLeast(0)
+                onProgress(0, totalCount)
+                var processed = 0
+
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
                     val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
@@ -88,6 +95,10 @@ object LibraryScanner {
                         dateAddedMs = if (addedCol >= 0) cursor.getLong(addedCol) * 1000L else System.currentTimeMillis()
                     )
                     results.add(entity)
+                    processed++
+                    if (processed % 8 == 0 || processed == totalCount) {
+                        onProgress(processed, totalCount)
+                    }
                 }
             }
         }

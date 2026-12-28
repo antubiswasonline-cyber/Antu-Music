@@ -74,6 +74,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -529,6 +530,13 @@ fun NowPlayingScreen(
                         rotationZ = (animStageX / skipThresholdPx).coerceIn(-1.2f, 1.2f) * 3.0f
                     }
                 ) { mode ->
+                    val activeEngine = state.telemetry.activeEngine
+                    val nonPcmEngineLabel = if (state.isPlaying &&
+                        (activeEngine == com.example.core.model.AudioEngineId.PLATFORM_MEDIA ||
+                            activeEngine == com.example.core.model.AudioEngineId.LIBVLC_BACKEND)
+                    ) {
+                        activeEngine.shortName
+                    } else null
                     when (mode) {
                         0 -> {
                             Surface(
@@ -555,6 +563,7 @@ fun NowPlayingScreen(
                                 rmsRightDb = state.telemetry.rmsRightDb,
                                 sampleRateHz = state.telemetry.sourceSampleRateHz,
                                 compact = isCompact,
+                                nonPcmEngineLabel = nonPcmEngineLabel,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .fillMaxHeight()
@@ -589,7 +598,23 @@ fun NowPlayingScreen(
                                         )
                                     }
                                     Spacer(Modifier.height(10.dp))
-                                    LiveWaveformCanvas(samples = waveform, modifier = Modifier.fillMaxSize())
+                                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        LiveWaveformCanvas(samples = waveform, modifier = Modifier.fillMaxSize())
+                                        if (nonPcmEngineLabel != null) {
+                                            Surface(
+                                                shape = RoundedCornerShape(50),
+                                                color = cs.surfaceContainerHighest.copy(alpha = 0.92f)
+                                            ) {
+                                                Text(
+                                                    text = "No PCM tap on $nonPcmEngineLabel · switch engine for live scope",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = cs.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -621,12 +646,28 @@ fun NowPlayingScreen(
                                         )
                                     }
                                     Spacer(Modifier.height(6.dp))
-                                    LiveRadialVisualizerCanvas(
-                                        spectrum = spectrum,
-                                        waveform = waveform,
-                                        isPlaying = state.isPlaying,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
+                                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        LiveRadialVisualizerCanvas(
+                                            spectrum = spectrum,
+                                            waveform = waveform,
+                                            isPlaying = state.isPlaying,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        if (nonPcmEngineLabel != null) {
+                                            Surface(
+                                                shape = RoundedCornerShape(50),
+                                                color = cs.surfaceContainerHighest.copy(alpha = 0.92f)
+                                            ) {
+                                                Text(
+                                                    text = "No PCM tap on $nonPcmEngineLabel · switch engine for live FFT",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = cs.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -900,10 +941,15 @@ fun NowPlayingScreen(
 
             Spacer(Modifier.height(gapSm))
 
-            // Interactive Waveform Seekbar (zero snap-back scrubbing + tap)
+            var showRemainingTime by remember { mutableStateOf(false) }
+
+            // Interactive High-Resolution Audio Waveform Scrubber (real peaks + tap-to-seek + preview bubble)
             InteractiveWaveformSeekbar(
                 progress = progressFraction,
+                durationMs = state.durationMs,
                 trackId = track.id,
+                trackUri = track.uriString,
+                isTestSignal = track.isTestSignal,
                 isPlaying = state.isPlaying,
                 isDragging = isDragging,
                 onSeekPreview = { frac ->
@@ -924,18 +970,47 @@ fun NowPlayingScreen(
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     formatDuration(displayedPositionMs),
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = com.example.ui.theme.JetBrainsMonoFont,
+                        fontWeight = if (isDragging) FontWeight.Bold else FontWeight.Medium
+                    ),
                     color = if (isDragging) cs.primary else cs.onSurfaceVariant
                 )
-                Text(
-                    formatDuration(state.durationMs),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = cs.onSurfaceVariant
-                )
+                val remainingMs = (state.durationMs - displayedPositionMs).coerceAtLeast(0L)
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(28.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable { showRemainingTime = !showRemainingTime }
+                        .padding(horizontal = 6.dp)
+                        .semantics {
+                            contentDescription = if (showRemainingTime) {
+                                "Remaining time. Double tap to show total duration."
+                            } else {
+                                "Total duration. Double tap to show remaining time."
+                            }
+                        }
+                        .testTag("np_duration_toggle"),
+                    contentAlignment = Alignment.CenterEnd
+                ) {
+                    Text(
+                        text = if (showRemainingTime && state.durationMs > 0L) {
+                            "-${formatDuration(remainingMs)}"
+                        } else {
+                            formatDuration(state.durationMs)
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = com.example.ui.theme.JetBrainsMonoFont
+                        ),
+                        color = cs.onSurfaceVariant
+                    )
+                }
             }
 
             Spacer(Modifier.height(gapSm))

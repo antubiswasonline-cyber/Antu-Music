@@ -69,6 +69,8 @@ private:
     void* mSwrCtx = nullptr;      // SwrContext*
     void* mFrame = nullptr;       // AVFrame*
     void* mPacket = nullptr;      // AVPacket*
+    bool mSentEofFlush = false;
+    bool mDrainedSwr = false;
 #endif
 };
 

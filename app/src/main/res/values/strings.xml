@@ -5,4 +5,7 @@
     <string name="developer_email">antu.biswas.me@gmail.com</string>
     <string name="notification_channel_name">Music Playback</string>
     <string name="notification_channel_desc">Controls for active Antu Music playback</string>
+    <string name="scan_local_music">Scan local music</string>
+    <string name="scanning_local_music">Scanning local music…</string>
+    <string name="scanning_local_music_progress">Scanning local music… (%1$d / %2$d)</string>
 </resources>

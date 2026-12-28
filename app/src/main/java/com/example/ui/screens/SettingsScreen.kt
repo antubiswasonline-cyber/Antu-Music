@@ -1,12 +1,15 @@
 package com.example.ui.screens
 
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
+import com.example.audio.service.AntuPlaybackService
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -250,6 +253,42 @@ fun SettingsScreen(
                         )
                         if (selected) FormatBadge("ACTIVE", accent = SignalEmerald)
                     }
+                }
+                Spacer(Modifier.height(6.dp))
+                val nm = remember(context) { context.getSystemService(NotificationManager::class.java) }
+                val notifsEnabled = nm?.areNotificationsEnabled() != false
+                val channelBlocked = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    nm?.getNotificationChannel(AntuPlaybackService.CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE
+                val notifStatusOk = notifsEnabled && !channelBlocked
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable {
+                            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                            }
+                            runCatching { context.startActivity(intent) }
+                        }
+                        .padding(horizontal = 8.dp, vertical = 10.dp)
+                        .testTag("settings_notification_controls_row"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Media Notification Controls", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            if (notifStatusOk) "Enabled · Tap to manage shade & lockscreen controls"
+                            else "Blocked in system settings · Tap to enable",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    FormatBadge(
+                        if (notifStatusOk) "ON" else "OFF",
+                        accent = if (notifStatusOk) SignalEmerald else MaterialTheme.colorScheme.error
+                    )
                 }
             }
         }

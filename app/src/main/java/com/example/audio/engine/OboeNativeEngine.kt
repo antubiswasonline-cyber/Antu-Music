@@ -16,7 +16,9 @@ import com.example.core.model.EngineStatusSnapshot
 class OboeNativeEngine : AudioEngine {
     override val id: AudioEngineId = AudioEngineId.OBOE_NATIVE
 
+    @Volatile
     private var nativeHandle: Long = 0L
+    private val handleLock = Any()
     private var activeSampleRate: Int = 48000
     private var activeBufferFrames: Int = 0
     private var activeEncodingLabel: String = "PCM 32-bit Float"
@@ -110,11 +112,17 @@ class OboeNativeEngine : AudioEngine {
     override fun getPlaybackHeadFrames(): Long =
         if (nativeHandle != 0L) nativeGetPlaybackHeadFrames(nativeHandle) else 0L
 
+    override fun getQueuedFrames(): Int =
+        if (nativeHandle != 0L) nativeGetQueuedFrames(nativeHandle).coerceAtLeast(0) else 0
+
     fun getBackendDetail(): String = activeBackendDetail
 
     override fun release() {
-        val h = nativeHandle
-        nativeHandle = 0L
+        val h = synchronized(handleLock) {
+            val cur = nativeHandle
+            nativeHandle = 0L
+            cur
+        }
         if (h != 0L) {
             runCatching { nativeDestroy(h) }
         }
@@ -141,6 +149,7 @@ class OboeNativeEngine : AudioEngine {
     private external fun nativeWriteStereoFloat(handle: Long, buffer: FloatArray, frameCount: Int): Int
     private external fun nativeGetUnderrunCount(handle: Long): Int
     private external fun nativeGetPlaybackHeadFrames(handle: Long): Long
+    private external fun nativeGetQueuedFrames(handle: Long): Int
     private external fun nativeDestroy(handle: Long)
 
     companion object {

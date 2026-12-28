@@ -5,6 +5,8 @@ import android.net.Uri
 import com.example.core.model.AudioDecoderId
 import com.example.core.model.AudioTrackItem
 import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileInputStream
 import java.io.InputStream
 import kotlin.math.max
 import kotlin.math.min
@@ -90,7 +92,7 @@ class UncompressedPcmDecoder : AudioDecoder {
         stream?.close()
         val ctx = contextRef ?: return
         val uri = trackUri ?: return
-        val raw = ctx.contentResolver.openInputStream(uri)
+        val raw = openInputStreamCompat(ctx, uri)
             ?: throw IllegalStateException("Unable to open audio stream for $uri")
         val input = BufferedInputStream(raw, 65536)
         val skipTarget = dataOffset + frameOffset * bytesPerFrame
@@ -180,7 +182,8 @@ class UncompressedPcmDecoder : AudioDecoder {
                         ((buf[offset + 3].toInt() and 0xFF) shl 24)
                 }
                 if (audioFormat == 3) {
-                    java.lang.Float.intBitsToFloat(bits).coerceIn(-1f, 1f)
+                    val v = java.lang.Float.intBitsToFloat(bits)
+                    if (v.isFinite()) v.coerceIn(-1f, 1f) else 0f
                 } else {
                     (bits.toDouble() / 2147483648.0).toFloat()
                 }
@@ -190,7 +193,8 @@ class UncompressedPcmDecoder : AudioDecoder {
     }
 
     override fun seekTo(positionMs: Long) {
-        val targetFrame = ((positionMs * sampleRateHz) / 1000L).coerceIn(0L, max(0L, totalFrames))
+        val rawFrame = ((positionMs.coerceAtLeast(0L) * sampleRateHz) / 1000L)
+        val targetFrame = if (totalFrames > 0L) rawFrame.coerceIn(0L, totalFrames) else rawFrame
         runCatching { openDataStream(targetFrame) }
     }
 
@@ -211,10 +215,18 @@ class UncompressedPcmDecoder : AudioDecoder {
     )
 
     companion object {
+        private fun openInputStreamCompat(context: Context, uri: Uri): InputStream? {
+            return when {
+                uri.scheme == "file" -> uri.path?.let { FileInputStream(File(it)) }
+                uri.scheme.isNullOrBlank() && uri.toString().startsWith("/") -> FileInputStream(File(uri.toString()))
+                else -> context.contentResolver.openInputStream(uri)
+            }
+        }
+
         fun readHeader(context: Context, uri: Uri): PcmHeader? = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { raw ->
-                val buf = ByteArray(16)
-                if (raw.read(buf, 0, 12) < 12) return null
+            openInputStreamCompat(context, uri)?.use { raw ->
+                val buf = ByteArray(12)
+                if (!readExact(raw, buf, 12)) return null
                 val magic = String(buf, 0, 4, Charsets.US_ASCII)
                 val form = String(buf, 8, 4, Charsets.US_ASCII)
                 when {

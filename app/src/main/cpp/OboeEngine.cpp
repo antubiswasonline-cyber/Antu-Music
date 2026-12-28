@@ -38,6 +38,15 @@ std::string OboeEngine::probeCapabilities() {
     std::shared_ptr<oboe::AudioStream> testStream;
     oboe::Result result = builder.openStream(testStream);
     if (result != oboe::Result::OK || !testStream) {
+        oboe::AudioStreamBuilder fallbackBuilder;
+        fallbackBuilder.setDirection(oboe::Direction::Output)
+                       ->setChannelCount(oboe::ChannelCount::Stereo)
+                       ->setPerformanceMode(oboe::PerformanceMode::None)
+                       ->setSharingMode(oboe::SharingMode::Shared)
+                       ->setFormat(oboe::AudioFormat::Unspecified);
+        result = fallbackBuilder.openStream(testStream);
+    }
+    if (result != oboe::Result::OK || !testStream) {
         return std::string("ERROR: ") + oboe::convertToText(result);
     }
 
@@ -83,6 +92,7 @@ OboeStreamInfo OboeEngine::openLocked(int32_t sampleRateHz,
     mFramesServed.store(0, std::memory_order_relaxed);
     mAbortWrite.store(false, std::memory_order_release);
     mClearPending.store(false, std::memory_order_release);
+    mReleased.store(false, std::memory_order_release);
 
     const oboe::AudioFormat targetFmt = requestFloat ? oboe::AudioFormat::Float : oboe::AudioFormat::I16;
     const oboe::PerformanceMode perfMode = lowLatency ? oboe::PerformanceMode::LowLatency : oboe::PerformanceMode::None;
@@ -218,6 +228,8 @@ void OboeEngine::flush() {
     mClearPending.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mLock);
     if (mStream && !mIsPlaying.load(std::memory_order_acquire)) {
+        mRingBuffer.clear();
+        mClearPending.store(false, std::memory_order_release);
         const oboe::StreamState state = mStream->getState();
         if (state == oboe::StreamState::Open ||
             state == oboe::StreamState::Paused ||
@@ -228,6 +240,7 @@ void OboeEngine::flush() {
 }
 
 void OboeEngine::release() {
+    mReleased.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mLock);
     closeLocked();
 }
@@ -254,6 +267,15 @@ void OboeEngine::setPreferredDevice(int32_t deviceId) {
 
 int32_t OboeEngine::writeStereoFloat(const float* samples, int32_t frameCount) {
     if (!samples || frameCount <= 0) return 0;
+
+    int32_t clearWaits = 0;
+    while (mClearPending.load(std::memory_order_acquire) &&
+           mIsPlaying.load(std::memory_order_acquire) &&
+           !mAbortWrite.load(std::memory_order_acquire) &&
+           clearWaits < 20) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        clearWaits++;
+    }
 
     int32_t totalWritten = 0;
     int32_t stallLoops = 0;
@@ -294,6 +316,10 @@ int64_t OboeEngine::getPlaybackHeadFrames() const {
         if (read > 0) return read;
     }
     return mFramesServed.load(std::memory_order_relaxed);
+}
+
+int32_t OboeEngine::getQueuedFrames() const noexcept {
+    return static_cast<int32_t>(mRingBuffer.availableReadFrames());
 }
 
 OboeStreamInfo OboeEngine::getStreamInfo() const {
@@ -358,8 +384,11 @@ oboe::DataCallbackResult OboeEngine::onAudioReady(oboe::AudioStream* audioStream
 
 void OboeEngine::onErrorAfterClose(oboe::AudioStream* /*audioStream*/, oboe::Result error) {
     LOGW("Oboe stream error after close: %s", oboe::convertToText(error));
-    if (error == oboe::Result::ErrorDisconnected && mIsPlaying.load(std::memory_order_acquire)) {
+    if (error == oboe::Result::ErrorDisconnected &&
+        !mReleased.load(std::memory_order_acquire) &&
+        mIsPlaying.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(mLock);
+        if (mReleased.load(std::memory_order_acquire)) return;
         OboeStreamInfo reopened = openLocked(mLastSampleRate, oboe::kUnspecified, mLastLowLatency, mLastRequestFloat);
         if (reopened.ok && mStream) {
             mIsPlaying.store(true, std::memory_order_release);

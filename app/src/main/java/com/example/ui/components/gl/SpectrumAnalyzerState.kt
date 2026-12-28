@@ -70,11 +70,13 @@ data class GlSpectrumTheme(
 
 /**
  * Zero-allocation frame-rate-independent ballistics & waterfall spectrogram ring buffer.
- * Safe to test directly on the JVM and safe for single-producer/single-consumer GL rendering.
+ * Uses an O(bandCount) GPU ring buffer with sub-row scroll phase so the OpenGL ES 3.0 renderer
+ * never shifts full texture arrays on the CPU or uploads unchanged rows.
  */
 class SpectrumHistoryBuffer(
     val bandCount: Int = 40,
-    val historyRows: Int = 96
+    val historyRows: Int = 96,
+    private val maintainLinearWaterfall: Boolean = true
 ) {
     val smoothed = FloatArray(bandCount)
     val peaks = FloatArray(bandCount)
@@ -96,8 +98,20 @@ class SpectrumHistoryBuffer(
     private var leftHoldTimer = 0f
     private var rightHoldTimer = 0f
 
-    // Single-channel spectrogram texture bytes (0..255), top row = newest frame
-    val waterfallBytes = ByteArray(bandCount * historyRows)
+    // Zero-copy single-channel GPU ring buffer (0..255). headRow = most recently committed row.
+    val waterfallRingBytes = ByteArray(bandCount * historyRows)
+    val latestRowBytes = ByteArray(bandCount)
+    var headRow: Int = 0
+        private set
+    val liveRow: Int
+        get() = (headRow + 1) % historyRows
+    var scrollPhase: Float = 0f
+        private set
+    var pendingRingUploads: Int = 0
+        private set
+
+    // Legacy linear buffer (top row = newest frame), maintained only when requested (e.g. unit tests)
+    val waterfallBytes = ByteArray(if (maintainLinearWaterfall) bandCount * historyRows else 0)
     private var waterfallPushAccum = 0f
 
     /**
@@ -136,17 +150,19 @@ class SpectrumHistoryBuffer(
             } else {
                 cur + (target - cur) * decayFactor
             }
-            smoothed[i] = if (next < 0.002f) 0f else next
+            val clean = if (next < 0.002f) 0f else next
+            smoothed[i] = clean
+            latestRowBytes[i] = (clean.coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255).toByte()
 
             // Peak-hold with short hang time followed by smooth gravity drop
-            if (next >= peaks[i]) {
-                peaks[i] = next
+            if (clean >= peaks[i]) {
+                peaks[i] = clean
                 peakHoldTimers[i] = PEAK_HOLD_SECONDS
             } else if (peakHoldTimers[i] > 0f) {
                 peakHoldTimers[i] = (peakHoldTimers[i] - dt).coerceAtLeast(0f)
             } else {
                 val fallen = peaks[i] - PEAK_FALL_PER_SEC * dt
-                peaks[i] = fallen.coerceAtLeast(next)
+                peaks[i] = fallen.coerceAtLeast(clean)
             }
         }
 
@@ -179,19 +195,47 @@ class SpectrumHistoryBuffer(
             rightPeakHold = (rightPeakHold - PEAK_FALL_PER_SEC * dt).coerceAtLeast(rightPeak)
         }
 
-        // Scroll waterfall texture downward at a consistent time scale across 60/90/120 Hz screens
+        // Advance waterfall ring buffer at a consistent time scale across 60/90/120 Hz screens
         waterfallPushAccum += dt
         val rowInterval = 1f / WATERFALL_ROWS_PER_SEC
-        var pushed = false
+        var pushedCount = 0
+        while (waterfallPushAccum >= rowInterval && pushedCount < 3) {
+            waterfallPushAccum -= rowInterval
+            pushRingRow()
+            if (maintainLinearWaterfall) {
+                pushWaterfallRow()
+            }
+            pushedCount++
+        }
         if (waterfallPushAccum >= rowInterval) {
             waterfallPushAccum %= rowInterval
-            pushWaterfallRow()
-            pushed = true
         }
-        return pushed
+        scrollPhase = (waterfallPushAccum / rowInterval).coerceIn(0f, 0.9999f)
+        return pushedCount > 0
+    }
+
+    /**
+     * O(bandCount) ring-buffer append: advances [headRow] and writes only the newest row.
+     */
+    fun pushRingRow() {
+        headRow = (headRow + 1) % historyRows
+        val dstOffset = headRow * bandCount
+        for (i in 0 until bandCount) {
+            val b = (smoothed[i].coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255).toByte()
+            latestRowBytes[i] = b
+            waterfallRingBytes[dstOffset + i] = b
+        }
+        pendingRingUploads = (pendingRingUploads + 1).coerceAtMost(historyRows)
+    }
+
+    fun consumePendingRingUploads(): Int {
+        val count = pendingRingUploads
+        pendingRingUploads = 0
+        return count
     }
 
     fun pushWaterfallRow() {
+        if (waterfallBytes.isEmpty()) return
         // Shift existing rows down by 1 row (row 0 stays at top as newest spectrum)
         val rowBytes = bandCount
         System.arraycopy(
@@ -211,7 +255,12 @@ class SpectrumHistoryBuffer(
         smoothed.fill(0f)
         peaks.fill(0f)
         peakHoldTimers.fill(0f)
-        waterfallBytes.fill(0)
+        waterfallRingBytes.fill(0)
+        latestRowBytes.fill(0)
+        if (waterfallBytes.isNotEmpty()) waterfallBytes.fill(0)
+        headRow = 0
+        scrollPhase = 0f
+        pendingRingUploads = historyRows
         leftPeak = 0f; rightPeak = 0f
         leftRms = 0f; rightRms = 0f
         leftPeakHold = 0f; rightPeakHold = 0f

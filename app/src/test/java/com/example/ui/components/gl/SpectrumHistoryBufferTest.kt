@@ -146,4 +146,45 @@ class SpectrumHistoryBufferTest {
         assertEquals(SpectrumViewMode.PEAK_METER, SpectrumViewMode.fromId(2))
         assertEquals(SpectrumViewMode.BARS, SpectrumViewMode.fromId(99))
     }
+
+    @Test
+    fun `ring buffer wraps headRow and liveRow cleanly and tracks pending uploads without shifting`() {
+        val buffer = SpectrumHistoryBuffer(bandCount = 4, historyRows = 4, maintainLinearWaterfall = false)
+        assertEquals(0, buffer.waterfallBytes.size)
+        assertEquals(0, buffer.headRow)
+        assertEquals(1, buffer.liveRow)
+
+        // Push 5 rows into a 4-row ring so it wraps past index 3 back to 1
+        for (step in 1..5) {
+            buffer.smoothed[0] = step * 0.2f
+            buffer.pushRingRow()
+        }
+        assertEquals(1, buffer.headRow)
+        assertEquals(2, buffer.liveRow)
+        assertEquals(4, buffer.consumePendingRingUploads())
+        assertEquals(0, buffer.consumePendingRingUploads())
+        val newestVal = buffer.waterfallRingBytes[buffer.headRow * 4].toInt() and 0xFF
+        assertEquals(255, newestVal)
+    }
+
+    @Test
+    fun `step updates scrollPhase smoothly inside unit interval`() {
+        val buffer = SpectrumHistoryBuffer(bandCount = 4, historyRows = 8, maintainLinearWaterfall = false)
+        val signal = FloatArray(4) { 0.5f }
+        buffer.step(signal, -6f, -6f, -12f, -12f, dtSeconds = 0.011f)
+        assertTrue("Expected scrollPhase in (0, 1), got ${buffer.scrollPhase}", buffer.scrollPhase > 0.4f && buffer.scrollPhase < 0.6f)
+        assertEquals(0, buffer.pendingRingUploads)
+
+        buffer.step(signal, -6f, -6f, -12f, -12f, dtSeconds = 0.015f)
+        assertEquals(1, buffer.pendingRingUploads)
+        assertTrue("scrollPhase should wrap below 1", buffer.scrollPhase in 0f..0.9999f)
+    }
+
+    @Test
+    fun `isOpenGlEs3OrHigher parses driver version strings accurately`() {
+        assertTrue(OpenGlSpectrumRenderer.isOpenGlEs3OrHigher("OpenGL ES 3.0 V@0530.0"))
+        assertTrue(OpenGlSpectrumRenderer.isOpenGlEs3OrHigher("OpenGL ES 3.2 build 1.15"))
+        assertFalse(OpenGlSpectrumRenderer.isOpenGlEs3OrHigher("OpenGL ES 2.0 (SwiftShader)"))
+        assertFalse(OpenGlSpectrumRenderer.isOpenGlEs3OrHigher(""))
+    }
 }

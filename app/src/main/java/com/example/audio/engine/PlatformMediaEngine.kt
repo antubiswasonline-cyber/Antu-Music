@@ -177,15 +177,34 @@ class PlatformMediaEngine(
         uriString: String,
         preferredDevice: AudioDeviceInfo?,
         volume: Float,
-        speed: Float
+        speed: Float,
+        startPositionMs: Long = 0L,
+        autoPlay: Boolean = true
     ) {
         prepare(uriString, preferredDevice, volume, speed)
-        if (activeSpeed != 1.0f && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            runCatching {
-                player?.playbackParams = PlaybackParams().setSpeed(activeSpeed)
+        if (startPositionMs > 0L) {
+            seekTo(startPositionMs)
+        }
+        if (autoPlay) {
+            if (activeSpeed != 1.0f && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                runCatching {
+                    player?.playbackParams = PlaybackParams().setSpeed(activeSpeed)
+                }
+            }
+            play()
+        } else {
+            synchronized(lock) {
+                isPaused = true
+                _engineState.update {
+                    it.copy(
+                        runtimeStatus = EngineRuntimeStatus.AVAILABLE,
+                        isPlaying = false,
+                        isPaused = true,
+                        positionMs = startPositionMs.coerceAtLeast(0L)
+                    )
+                }
             }
         }
-        play()
     }
 
     fun play(): Unit = synchronized(lock) {
@@ -307,9 +326,12 @@ class PlatformMediaEngine(
 
     fun setSpeed(speed: Float) {
         activeSpeed = speed.coerceIn(0.5f, 2.0f)
-        if (prepared && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            runCatching {
-                player?.playbackParams = PlaybackParams().setSpeed(activeSpeed)
+        synchronized(lock) {
+            val mp = player ?: return
+            if (prepared && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && runCatching { mp.isPlaying }.getOrDefault(false)) {
+                runCatching {
+                    mp.playbackParams = PlaybackParams().setSpeed(activeSpeed)
+                }
             }
         }
     }

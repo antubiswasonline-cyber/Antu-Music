@@ -190,6 +190,19 @@ std::string AAudioEngine::probeCapabilities() {
     api.builderDelete(builder);
 
     if (res != AAUDIO_OK || !stream) {
+        AAudioStreamBuilder* fb = nullptr;
+        if (api.createStreamBuilder(&fb) == AAUDIO_OK && fb) {
+            api.builderSetDirection(fb, AAUDIO_DIRECTION_OUTPUT);
+            api.builderSetChannelCount(fb, 2);
+            api.builderSetPerformanceMode(fb, AAUDIO_PERFORMANCE_MODE_NONE);
+            api.builderSetSharingMode(fb, AAUDIO_SHARING_MODE_SHARED);
+            api.builderSetFormat(fb, AAUDIO_FORMAT_UNSPECIFIED);
+            res = api.builderOpenStream(fb, &stream);
+            api.builderDelete(fb);
+        }
+    }
+
+    if (res != AAUDIO_OK || !stream) {
         return "ERROR|AAudio probe openStream failed: " + resultText(api, res);
     }
 
@@ -239,6 +252,7 @@ AAudioStreamInfo AAudioEngine::openLocked(int32_t sampleRateHz,
     mFramesServed.store(0, std::memory_order_relaxed);
     mAbortWrite.store(false, std::memory_order_release);
     mClearPending.store(false, std::memory_order_release);
+    mDisconnected.store(false, std::memory_order_release);
 
     auto tryOpen = [&](aaudio_sharing_mode_t sharing,
                        aaudio_format_t format,
@@ -359,6 +373,8 @@ void AAudioEngine::flush() {
     std::lock_guard<std::mutex> lock(mLock);
     const auto& api = getApi();
     if (mStream && api.loaded && !mIsPlaying.load(std::memory_order_acquire)) {
+        mRingBuffer.clear();
+        mClearPending.store(false, std::memory_order_release);
         flushIfValid(api, mStream, /*waitIfStopping=*/false);
     }
 }
@@ -391,6 +407,16 @@ void AAudioEngine::setPreferredDevice(int32_t deviceId) {
 
 int32_t AAudioEngine::writeStereoFloat(const float* samples, int32_t frameCount) {
     if (!samples || frameCount <= 0) return 0;
+    if (mDisconnected.load(std::memory_order_acquire)) return -1;
+
+    int32_t clearWaits = 0;
+    while (mClearPending.load(std::memory_order_acquire) &&
+           mIsPlaying.load(std::memory_order_acquire) &&
+           !mAbortWrite.load(std::memory_order_acquire) &&
+           clearWaits < 20) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        clearWaits++;
+    }
 
     int32_t totalWritten = 0;
     int32_t stallLoops = 0;
@@ -407,6 +433,9 @@ int32_t AAudioEngine::writeStereoFloat(const float* samples, int32_t frameCount)
                 if (++stallLoops > 150) break;
             }
         }
+    }
+    if (totalWritten == 0 && mDisconnected.load(std::memory_order_acquire)) {
+        return -1;
     }
     return totalWritten;
 }
@@ -429,6 +458,10 @@ int64_t AAudioEngine::getPlaybackHeadFrames() const {
         if (read > 0) return read;
     }
     return mFramesServed.load(std::memory_order_relaxed);
+}
+
+int32_t AAudioEngine::getQueuedFrames() const noexcept {
+    return static_cast<int32_t>(mRingBuffer.availableReadFrames());
 }
 
 AAudioStreamInfo AAudioEngine::getStreamInfo() const {
@@ -496,6 +529,7 @@ void AAudioEngine::onError(AAudioStream* /*stream*/, aaudio_result_t error) {
     if (error == AAUDIO_ERROR_DISCONNECTED) {
         mIsPlaying.store(false, std::memory_order_release);
         mAbortWrite.store(true, std::memory_order_release);
+        mDisconnected.store(true, std::memory_order_release);
     }
 }
 

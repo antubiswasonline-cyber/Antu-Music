@@ -44,6 +44,7 @@ public:
     int32_t writeStereoFloat(const float* samples, int32_t frameCount);
     int32_t getUnderrunCount() const;
     int64_t getPlaybackHeadFrames() const;
+    int32_t getQueuedFrames() const noexcept;
     OboeStreamInfo getStreamInfo() const;
 
     // oboe::AudioStreamDataCallback
@@ -65,12 +66,13 @@ private:
 
     mutable std::mutex mLock;
     std::shared_ptr<oboe::AudioStream> mStream;
-    SpscRingBuffer mRingBuffer{65536};
+    SpscRingBuffer mRingBuffer{16384};
 
     std::atomic<float> mVolume{1.0f};
     std::atomic<bool> mIsPlaying{false};
     std::atomic<bool> mAbortWrite{false};
     std::atomic<bool> mClearPending{false};
+    std::atomic<bool> mReleased{false};
     std::atomic<int32_t> mSoftUnderruns{0};
     std::atomic<int64_t> mFramesServed{0};
     std::atomic<bool> mStreamIsFloat{true};

@@ -24,25 +24,30 @@ class FfmpegAudioDecoder : AudioDecoder {
 
     override fun open(context: Context, track: AudioTrackItem): DecodedFormatInfo {
         close()
-        val path = resolveReadablePath(context, track.uriString)
-        val b = FfmpegNativeBridge()
-        val info = b.open(
-            pathOrUrl = path,
-            targetSampleRateHz = 0, // preserve source sample rate
-            outputFormat = FfmpegPcmFormat.PCM_FLOAT32
-        )
-        bridge = b
-        return DecodedFormatInfo(
-            decoderId = id,
-            implementationName = "FFmpeg LGPL (${info.codecName})",
-            container = track.container.ifBlank { track.fileName.substringAfterLast('.', "AUDIO").uppercase() },
-            codec = info.codecName.uppercase(),
-            sampleRateHz = info.sampleRateHz,
-            bitDepth = info.sourceBitDepth,
-            channels = info.channels,
-            durationMs = info.durationMs,
-            isDsd = false
-        )
+        try {
+            val path = resolveReadablePath(context, track.uriString)
+            val b = FfmpegNativeBridge()
+            bridge = b
+            val info = b.open(
+                pathOrUrl = path,
+                targetSampleRateHz = 0, // preserve source sample rate
+                outputFormat = FfmpegPcmFormat.PCM_FLOAT32
+            )
+            return DecodedFormatInfo(
+                decoderId = id,
+                implementationName = "FFmpeg LGPL (${info.codecName})",
+                container = track.container.ifBlank { track.fileName.substringAfterLast('.', "AUDIO").uppercase() },
+                codec = info.codecName.uppercase(),
+                sampleRateHz = info.sampleRateHz,
+                bitDepth = info.sourceBitDepth,
+                channels = info.channels,
+                durationMs = info.durationMs,
+                isDsd = false
+            )
+        } catch (t: Throwable) {
+            close()
+            throw t
+        }
     }
 
     override fun readFrames(outStereoFloat: FloatArray, maxFrames: Int): Int {
@@ -68,10 +73,16 @@ class FfmpegAudioDecoder : AudioDecoder {
             uri.scheme.isNullOrBlank() && uriString.startsWith("/") -> uriString
             uri.scheme == "content" -> {
                 val tmp = File.createTempFile("antu_ff_", ".media", context.cacheDir)
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(tmp).use { output -> input.copyTo(output) }
-                } ?: throw IllegalStateException("Cannot read content URI: $uriString")
                 cachedTempFile = tmp
+                val stream = context.contentResolver.openInputStream(uri)
+                    ?: run {
+                        tmp.delete()
+                        cachedTempFile = null
+                        throw IllegalStateException("Cannot read content URI: $uriString")
+                    }
+                stream.use { input ->
+                    FileOutputStream(tmp).use { output -> input.copyTo(output) }
+                }
                 tmp.absolutePath
             }
             else -> uriString

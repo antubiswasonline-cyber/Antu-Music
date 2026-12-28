@@ -37,7 +37,12 @@ class FlacNativeBridge {
         release()
         handle = nativeCreate()
         if (handle == 0L) throw IllegalStateException("Failed to create libFLAC decoder instance.")
-        return parseNativeOpenResult(nativeOpen(handle, path), "libFLAC")
+        return try {
+            parseNativeOpenResult(nativeOpen(handle, path), "libFLAC")
+        } catch (t: Throwable) {
+            release()
+            throw t
+        }
     }
 
     fun readStereoFloat(outBuffer: FloatArray, maxFrames: Int): Int {
@@ -104,7 +109,12 @@ class SndfileNativeBridge {
         release()
         handle = nativeCreate()
         if (handle == 0L) throw IllegalStateException("Failed to create libsndfile decoder instance.")
-        return parseNativeOpenResult(nativeOpen(handle, path), "libsndfile")
+        return try {
+            parseNativeOpenResult(nativeOpen(handle, path), "libsndfile")
+        } catch (t: Throwable) {
+            release()
+            throw t
+        }
     }
 
     fun readStereoFloat(outBuffer: FloatArray, maxFrames: Int): Int {
@@ -172,7 +182,12 @@ class WavpackNativeBridge {
         release()
         handle = nativeCreate()
         if (handle == 0L) throw IllegalStateException("Failed to create WavPack decoder instance.")
-        return parseNativeOpenResult(nativeOpen(handle, path), "WavPack")
+        return try {
+            parseNativeOpenResult(nativeOpen(handle, path), "WavPack")
+        } catch (t: Throwable) {
+            release()
+            throw t
+        }
     }
 
     fun readStereoFloat(outBuffer: FloatArray, maxFrames: Int): Int {
@@ -239,7 +254,12 @@ class ApeNativeBridge {
         release()
         handle = nativeCreate()
         if (handle == 0L) throw IllegalStateException("Failed to create Monkey's Audio decoder instance.")
-        return parseNativeOpenResult(nativeOpen(handle, path), "Monkey's Audio")
+        return try {
+            parseNativeOpenResult(nativeOpen(handle, path), "Monkey's Audio")
+        } catch (t: Throwable) {
+            release()
+            throw t
+        }
     }
 
     fun readStereoFloat(outBuffer: FloatArray, maxFrames: Int): Int {
@@ -306,7 +326,12 @@ class OpenMptNativeBridge {
         release()
         handle = nativeCreate()
         if (handle == 0L) throw IllegalStateException("Failed to create libopenmpt decoder instance.")
-        return parseNativeOpenResult(nativeOpen(handle, path), "libopenmpt")
+        return try {
+            parseNativeOpenResult(nativeOpen(handle, path), "libopenmpt")
+        } catch (t: Throwable) {
+            release()
+            throw t
+        }
     }
 
     fun readStereoFloat(outBuffer: FloatArray, maxFrames: Int): Int {

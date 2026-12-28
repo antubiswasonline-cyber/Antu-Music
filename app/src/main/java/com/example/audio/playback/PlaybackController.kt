@@ -5,21 +5,21 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
-import android.os.Process
+import android.util.Log
 import com.example.audio.decoder.AudioDecoder
 import com.example.audio.decoder.DecoderManager
 import com.example.audio.decoder.MediaCodecDecoder
 import com.example.audio.dsp.AudioResampler
+import com.example.audio.dsp.AudioTelemetrySyncQueue
 import com.example.audio.dsp.DspProcessor
 import com.example.audio.dsp.FftAnalyzer
-import com.example.audio.engine.AAudioNativeEngine
 import com.example.audio.engine.AudioEngine
 import com.example.audio.engine.AudioEngineManager
 import com.example.audio.engine.EngineOutputConfig
 import com.example.audio.engine.LibVlcEngine
-import com.example.audio.engine.OboeNativeEngine
 import com.example.audio.engine.PlatformMediaEngine
 import com.example.audio.output.OutputRouter
+import com.example.audio.service.AntuPlaybackService
 import com.example.core.model.AudioDecoderId
 import com.example.core.model.AudioEngineId
 import com.example.core.model.AudioTrackItem
@@ -41,75 +41,32 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 
 /**
- * Deterministic, generation-guarded multi-engine audio playback pipeline:
- * Source -> DecoderManager -> Stateful Resampler -> Thread-Safe DspProcessor -> FftAnalyzer -> AudioEngine -> OutputRouter.
- *
- * All lifecycle transitions (prepare / switch / stop / fallback) are serialized off the Main thread
- * and guarded by a monotonic [playbackGeneration] token so rapid skips or late callbacks cannot race.
+ * Multi-engine playback controller restoring the pre-Media3 architecture:
+ * - Supports AudioTrack Pro/Low-Latency, Oboe Native, AAudio Native, Android MediaPlayer, and libVLC.
+ * - Direct PCM pipeline: Decoder -> Resampler -> DspProcessor -> FftAnalyzer (1024-pt / 40-band) -> Engine.
+ * - Preserves Auto-Resume across transient/permanent audio focus interruptions and app backgrounding,
+ *   while never auto-resuming after an explicit user pause.
  */
 class PlaybackController(
     private val context: Context,
     private val repository: LibraryRepository,
-    private val outputRouter: OutputRouter
+    private val outputRouter: OutputRouter,
+    val fftAnalyzer: FftAnalyzer = FftAnalyzer(fftSize = 1024, bandCount = 40)
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val pipelineDispatcher = Dispatchers.IO.limitedParallelism(1)
-    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val decoderManager = DecoderManager()
     private val dspProcessor = DspProcessor()
     private val resampler = AudioResampler()
-    val fftAnalyzer = FftAnalyzer(fftSize = 1024, bandCount = 40)
-
-    /** Monotonic session token incremented on every track change, stop, or release. */
-    private val playbackGeneration = AtomicLong(0L)
-
-    private val platformEngine: PlatformMediaEngine = AudioEngineManager.createPlatformEngine(context).apply {
-        setCallbacks(
-            onComplete = {
-                val gen = playbackGeneration.get()
-                scope.launch { onTrackFinished(gen) }
-            },
-            onError = { msg ->
-                val gen = playbackGeneration.get()
-                scope.launch { handlePlaybackError(msg, gen) }
-            },
-            onStatusChanged = { status, detail, error ->
-                AudioEngineManager.updateEngineStatus(AudioEngineId.PLATFORM_MEDIA, status, detail, error)
-                if (usingPlatformEngine) {
-                    _state.update { st ->
-                        st.copy(telemetry = st.telemetry.copy(engineRuntimeStatus = status))
-                    }
-                }
-            }
-        )
-    }
-
-    private val libVlcEngine: LibVlcEngine = AudioEngineManager.createLibVlcEngine(context).apply {
-        setCallbacks(
-            onComplete = {
-                val gen = playbackGeneration.get()
-                scope.launch { onTrackFinished(gen) }
-            },
-            onError = { msg ->
-                val gen = playbackGeneration.get()
-                scope.launch { handlePlaybackError(msg, gen) }
-            },
-            onStatusChanged = { status, detail, error ->
-                AudioEngineManager.updateEngineStatus(AudioEngineId.LIBVLC_BACKEND, status, detail, error)
-                if (usingLibVlcEngine) {
-                    _state.update { st ->
-                        st.copy(telemetry = st.telemetry.copy(engineRuntimeStatus = status))
-                    }
-                }
-            }
-        )
-    }
+    private val telemetrySyncQueue = AudioTelemetrySyncQueue(capacity = 256, bandCount = 40, waveformSize = 128)
+    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     private val _state = MutableStateFlow(PlaybackState())
     val state: StateFlow<PlaybackState> = _state.asStateFlow()
@@ -124,80 +81,91 @@ class PlaybackController(
     private var settings = UserSettings()
 
     @Volatile
-    private var activeThread: Thread? = null
+    private var activePcmEngine: AudioEngine? = null
 
     @Volatile
-    private var activeStopSignal: AtomicBoolean? = null
-    private val pausedFlag = AtomicBoolean(false)
-    private val seekTargetMs = AtomicLong(-1L)
+    private var activeDecoder: AudioDecoder? = null
 
     @Volatile
-    private var currentPcmEngine: AudioEngine? = null
+    private var activePlatformEngine: PlatformMediaEngine? = null
 
     @Volatile
-    private var usingPlatformEngine = false
+    private var activeLibVlcEngine: LibVlcEngine? = null
 
     @Volatile
-    private var usingLibVlcEngine = false
+    private var activeBackendKind: BackendKind = BackendKind.NONE
 
     @Volatile
-    private var resumeOnFocusGain = false
+    private var activeEngineId: AudioEngineId? = null
 
     @Volatile
-    private var interruptedBySystem = false
+    private var hasAppliedInitialSettings = false
+
+    private val backendLock = Any()
+    private val settingsLock = Any()
+
+    private val sessionId = AtomicLong(0L)
+    private val pcmPlaying = AtomicBoolean(false)
+    private val pausedByUser = AtomicBoolean(false)
+    private val pausedByInterruption = AtomicBoolean(false)
+    private val hasAudioFocus = AtomicBoolean(false)
+    private val waitingForDelayedFocus = AtomicBoolean(false)
+    private val isDucked = AtomicBoolean(false)
+    private val pendingSeekMs = AtomicLong(-1L)
+    private val pcmFramesWritten = AtomicLong(0L)
+    private val pcmSeekBaseFrames = AtomicLong(0L)
+    private val pcmOutputRateHz = java.util.concurrent.atomic.AtomicInteger(48000)
 
     @Volatile
-    private var pausedByUser = false
+    private var userVolume: Float = 1.0f
 
-    @Volatile
-    private var isDucked = false
-
-    @Volatile
-    private var hasAudioFocus = false
-
-    private var focusRequest: AudioFocusRequest? = null
-    private var meterTickerJob: Job? = null
+    private var playbackThread: Thread? = null
+    private var tickerJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var startJob: Job? = null
 
-    @Volatile
-    private var onPlaybackStateChanged: ((PlaybackState) -> Unit)? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
 
-    fun setServiceCallback(callback: (PlaybackState) -> Unit) {
-        onPlaybackStateChanged = callback
-    }
-
-    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        when (change) {
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                val shouldAutoResume = (_state.value.isPlaying || _state.value.isPreparing || resumeOnFocusGain) && !pausedByUser
-                resumeOnFocusGain = shouldAutoResume
-                interruptedBySystem = shouldAutoResume
-                hasAudioFocus = false
-                isDucked = false
-                if (_state.value.isPlaying || _state.value.isPreparing) pause(abandonFocus = false)
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                // Notification sound / short cue: duck volume instead of stopping playback.
+                Log.d(TAG, "AudioFocus: LOSS_TRANSIENT_CAN_DUCK -> ducking to 25%")
+                if (_state.value.isPlaying && !isDucked.getAndSet(true)) {
+                    applyEngineVolume(effectiveOutputVolume())
+                }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                val shouldAutoResume = (_state.value.isPlaying || _state.value.isPreparing || resumeOnFocusGain) && !pausedByUser
-                resumeOnFocusGain = shouldAutoResume
-                interruptedBySystem = shouldAutoResume
-                hasAudioFocus = false
-                isDucked = false
-                if (_state.value.isPlaying || _state.value.isPreparing) pause(abandonFocus = false)
+                // Temporary interruption (call, voice message, short clip): pause and auto-resume on GAIN.
+                Log.d(TAG, "AudioFocus: LOSS_TRANSIENT -> pausing for auto-resume")
+                hasAudioFocus.set(false)
+                if (_state.value.isPlaying && !pausedByUser.get()) {
+                    pausedByInterruption.set(true)
+                    pauseInternal(fromUser = false)
+                }
             }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                isDucked = true
-                applyOutputVolume(_state.value.volume * 0.25f)
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                // Another app (e.g. Instagram Reels) claimed permanent audio focus.
+                // Pause cleanly and mark interrupted so we auto-resume on GAIN or when returning to Antu Music.
+                Log.d(TAG, "AudioFocus: LOSS -> pausing until GAIN or foreground return")
+                hasAudioFocus.set(false)
+                waitingForDelayedFocus.set(false)
+                clearDucking()
+                if (_state.value.isPlaying && !pausedByUser.get()) {
+                    pausedByInterruption.set(true)
+                    pauseInternal(fromUser = false)
+                }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
-                hasAudioFocus = true
-                if (isDucked) {
-                    isDucked = false
-                    applyOutputVolume(_state.value.volume)
-                }
-                if (resumeOnFocusGain && !pausedByUser && !_state.value.isPlaying) {
-                    resumeOnFocusGain = false
-                    interruptedBySystem = false
-                    resume()
+                Log.d(TAG, "AudioFocus: GAIN (ducked=${isDucked.get()}, interrupted=${pausedByInterruption.get()}, delayed=${waitingForDelayedFocus.get()})")
+                hasAudioFocus.set(true)
+                clearDucking()
+                val shouldResume = (pausedByInterruption.getAndSet(false) || waitingForDelayedFocus.getAndSet(false)) &&
+                    !pausedByUser.get() &&
+                    _state.value.currentTrack != null &&
+                    !_state.value.isPlaying
+                if (shouldResume) {
+                    resumeInternal(alreadyHoldingFocus = true)
                 }
             }
         }
@@ -207,50 +175,122 @@ class PlaybackController(
         AudioEngineManager.detectAllEngines(context)
         outputRouter.setOnDevicesChangedListener {
             scope.launch {
-                val raw = outputRouter.getRawDevice(settings.preferredOutputDeviceId)
-                currentPcmEngine?.setPreferredDevice(raw)
-                platformEngine.setPreferredDevice(raw)
+                val dev = outputRouter.getRawDevice(settings.preferredOutputDeviceId)
+                activePcmEngine?.setPreferredDevice(dev)
+                activePlatformEngine?.setPreferredDevice(dev)
                 refreshBitPerfectReport()
             }
         }
         startTelemetryTicker()
     }
 
-    fun applySettings(newSettings: UserSettings) {
-        val old = settings
-        settings = newSettings
-        dspProcessor.configure(newSettings.dsp, max(8000, _state.value.telemetry.internalSampleRateHz))
-
-        if (newSettings.bitPerfectMode && _state.value.volume < 1.0f) {
-            setVolume(1.0f)
-        }
-
-        if (old.preferredOutputDeviceId != newSettings.preferredOutputDeviceId) {
-            val raw = outputRouter.getRawDevice(newSettings.preferredOutputDeviceId)
-            currentPcmEngine?.setPreferredDevice(raw)
-            platformEngine.setPreferredDevice(raw)
-            refreshBitPerfectReport()
-        }
-
-        // Hot-switch engine/resampler/bit-depth asynchronously off the Main thread
-        val engineChanged = old.preferredEngine != newSettings.preferredEngine ||
-            old.bitDepthEncoding != newSettings.bitDepthEncoding ||
-            old.resamplerMethod != newSettings.resamplerMethod ||
-            old.targetSampleRateHz != newSettings.targetSampleRateHz ||
-            old.preferredDecoder != newSettings.preferredDecoder
-
+    fun onAppForegrounded() {
         val st = _state.value
-        if (engineChanged && st.currentTrack != null && st.isPlaying) {
-            schedulePlayTrack(st.currentTrack, st.positionMs)
-        } else {
-            refreshBitPerfectReport()
+        if (st.currentTrack == null) return
+        if (st.isPlaying) {
+            if (isDucked.get()) {
+                clearDucking()
+            }
+            return
         }
+        if ((pausedByInterruption.get() || waitingForDelayedFocus.get()) && !pausedByUser.get()) {
+            when (requestAudioFocusResult()) {
+                FocusRequestOutcome.GRANTED -> {
+                    pausedByInterruption.set(false)
+                    waitingForDelayedFocus.set(false)
+                    clearDucking()
+                    resumeInternal(alreadyHoldingFocus = true)
+                }
+                FocusRequestOutcome.DELAYED -> {
+                    waitingForDelayedFocus.set(true)
+                    _state.update { it.copy(statusMessage = "Waiting for audio focus…") }
+                }
+                FocusRequestOutcome.FAILED -> {
+                    Log.w(TAG, "AudioFocus still denied on foreground return")
+                }
+            }
+        }
+    }
+
+    /** Called by [AntuPlaybackService] when headphones/Bluetooth disconnect (ACTION_AUDIO_BECOMING_NOISY). */
+    fun pauseFromNoisyAudio() {
+        if (_state.value.isPlaying) {
+            Log.d(TAG, "Audio becoming noisy -> pausing playback")
+            pause()
+        }
+    }
+
+    fun applySettings(newSettings: UserSettings) {
+        val (hadInitial, engineOrDecoderChanged, pcmConfigChanged) = synchronized(settingsLock) {
+            val prev = settings
+            val initial = hasAppliedInitialSettings
+            hasAppliedInitialSettings = true
+            settings = newSettings
+            Triple(
+                initial,
+                prev.preferredEngine != newSettings.preferredEngine ||
+                    prev.preferredDecoder != newSettings.preferredDecoder ||
+                    prev.autoDecoderFallback != newSettings.autoDecoderFallback,
+                prev.bitDepthEncoding != newSettings.bitDepthEncoding ||
+                    prev.resamplerMethod != newSettings.resamplerMethod ||
+                    prev.targetSampleRateHz != newSettings.targetSampleRateHz ||
+                    prev.dsdPlaybackMode != newSettings.dsdPlaybackMode
+            )
+        }
+
+        val sr = _state.value.telemetry.internalSampleRateHz.takeIf { it > 0 } ?: outputRouter.getNativeSampleRateHz()
+        dspProcessor.configure(newSettings.dsp, sr)
+        if (newSettings.bitPerfectMode && userVolume < 1.0f) {
+            setVolume(1.0f)
+        } else {
+            applyEngineVolume(effectiveOutputVolume())
+        }
+        refreshBitPerfectReport()
+
+        if (!hadInitial) return
+
+        val shouldHotSwitch = engineOrDecoderChanged || (pcmConfigChanged && activeBackendKind == BackendKind.PCM)
+        if (shouldHotSwitch && _state.value.currentTrack != null && activeBackendKind != BackendKind.NONE) {
+            switchActivePipeline(newSettings, engineOrDecoderChanged)
+        }
+    }
+
+    private fun switchActivePipeline(newSettings: UserSettings, showSwitchLabel: Boolean) {
+        val st = _state.value
+        val track = st.currentTrack ?: return
+        val wasPlaying = st.isPlaying
+        val posMs = st.positionMs.coerceAtLeast(0L)
+        val statusPrefix = if (showSwitchLabel) {
+            "Switched pipeline (${newSettings.preferredEngine.shortName} · ${newSettings.preferredDecoder.shortName})"
+        } else {
+            "Updated output (${newSettings.bitDepthEncoding.displayName})"
+        }
+        Log.d(TAG, "Hot-switching active track \"${track.title}\" at ${posMs}ms (wasPlaying=$wasPlaying): $statusPrefix")
+        _state.update {
+            it.copy(
+                isPreparing = true,
+                lastError = null,
+                statusMessage = statusPrefix
+            )
+        }
+        startTrack(
+            track = track,
+            startPositionMs = posMs,
+            autoPlay = wasPlaying,
+            preserveFocus = true,
+            statusPrefix = statusPrefix
+        )
     }
 
     fun playQueue(tracks: List<AudioTrackItem>, startIndex: Int) {
         if (tracks.isEmpty()) return
         val idx = startIndex.coerceIn(0, tracks.lastIndex)
         val track = tracks[idx]
+        pausedByUser.set(false)
+        pausedByInterruption.set(false)
+        waitingForDelayedFocus.set(false)
+        isDucked.set(false)
+
         _state.update {
             it.copy(
                 queue = tracks,
@@ -260,10 +300,11 @@ class PlaybackController(
                 isPlaying = false,
                 positionMs = 0L,
                 durationMs = track.durationMs,
-                lastError = null
+                lastError = null,
+                statusMessage = "Loading ${track.title}…"
             )
         }
-        schedulePlayTrack(track, 0L)
+        startTrack(track)
     }
 
     fun playSingle(track: AudioTrackItem) {
@@ -277,8 +318,12 @@ class PlaybackController(
     fun retryLastTrack() {
         val st = _state.value
         val track = st.currentTrack ?: return
-        _state.update { it.copy(lastError = null) }
-        schedulePlayTrack(track, st.positionMs)
+        pausedByUser.set(false)
+        pausedByInterruption.set(false)
+        waitingForDelayedFocus.set(false)
+        isDucked.set(false)
+        _state.update { it.copy(lastError = null, isPreparing = true) }
+        startTrack(track, startPositionMs = st.positionMs.coerceAtLeast(0L))
     }
 
     fun enqueueNext(track: AudioTrackItem) {
@@ -292,17 +337,17 @@ class PlaybackController(
 
     fun enqueueLater(track: AudioTrackItem) {
         _state.update { st ->
-            val q = st.queue + track
-            st.copy(queue = q, statusMessage = "Added \"${track.title}\" to queue")
+            st.copy(queue = st.queue + track, statusMessage = "Added \"${track.title}\" to queue")
         }
     }
 
     fun removeFromQueue(index: Int) {
-        _state.update { st ->
-            if (index !in st.queue.indices || index == st.currentIndex) return@update st
-            val q = st.queue.toMutableList().apply { removeAt(index) }
-            val newIdx = if (index < st.currentIndex) st.currentIndex - 1 else st.currentIndex
-            st.copy(queue = q, currentIndex = newIdx)
+        val st = _state.value
+        if (index !in st.queue.indices || index == st.currentIndex) return
+        _state.update { cur ->
+            val q = cur.queue.toMutableList().apply { removeAt(index) }
+            val newIdx = if (index < cur.currentIndex) cur.currentIndex - 1 else cur.currentIndex
+            cur.copy(queue = q, currentIndex = newIdx)
         }
     }
 
@@ -310,100 +355,119 @@ class PlaybackController(
         val st = _state.value
         if (st.currentTrack == null) return
         if (st.isPlaying) {
-            pausedByUser = true
-            resumeOnFocusGain = false
-            interruptedBySystem = false
-            pause(abandonFocus = false)
+            pause()
         } else {
-            resume()
+            pausedByUser.set(false)
+            pausedByInterruption.set(false)
+            if (activeBackendKind == BackendKind.NONE) {
+                startTrack(st.currentTrack, startPositionMs = st.positionMs.coerceAtLeast(0L))
+            } else {
+                resumeInternal()
+            }
         }
     }
 
     fun pause() {
-        pausedByUser = true
-        resumeOnFocusGain = false
-        interruptedBySystem = false
-        pause(abandonFocus = false)
-    }
-
-    private fun pause(abandonFocus: Boolean) {
-        pausedFlag.set(true)
-        when {
-            usingPlatformEngine -> platformEngine.pause()
-            usingLibVlcEngine -> libVlcEngine.pause()
-            else -> currentPcmEngine?.pause()
-        }
-        if (abandonFocus) abandonAudioFocus()
-        _state.update { it.copy(isPlaying = false, isPreparing = false, statusMessage = "Paused") }
-        notifyService()
-    }
-
-    fun onAppResumed() {
-        if (!interruptedBySystem || pausedByUser) return
-        val st = _state.value
-        if (st.isPlaying || st.isPreparing || st.currentTrack == null) return
-        // Silently skip if another app/call still holds audio focus; keep flag set for next focus gain / return
-        if (!requestAudioFocus()) return
-        interruptedBySystem = false
-        resumeOnFocusGain = false
-        resumeWithFocusAlreadyHeld(st)
+        pausedByUser.set(true)
+        pausedByInterruption.set(false)
+        pauseInternal(fromUser = true)
     }
 
     fun resume() {
-        val st = _state.value
-        if (st.currentTrack == null) return
-        pausedByUser = false
-        if (!requestAudioFocus()) {
-            handlePlaybackError("Audio focus unavailable", playbackGeneration.get())
-            return
-        }
-        resumeOnFocusGain = false
-        interruptedBySystem = false
-        resumeWithFocusAlreadyHeld(st)
+        pausedByUser.set(false)
+        pausedByInterruption.set(false)
+        resumeInternal()
     }
 
-    private fun resumeWithFocusAlreadyHeld(st: PlaybackState) {
-        val track = st.currentTrack ?: return
-        if (activeThread == null && !usingPlatformEngine && !usingLibVlcEngine) {
-            schedulePlayTrack(track, st.positionMs)
-            return
+    private fun pauseInternal(fromUser: Boolean) {
+        pcmPlaying.set(false)
+        when (activeBackendKind) {
+            BackendKind.PCM -> activePcmEngine?.pause()
+            BackendKind.PLATFORM -> activePlatformEngine?.pause()
+            BackendKind.LIBVLC -> activeLibVlcEngine?.pause()
+            BackendKind.NONE -> Unit
         }
-        pausedFlag.set(false)
-        when {
-            usingPlatformEngine -> {
-                platformEngine.resume()
-                AudioEngineManager.updateEngineStatus(AudioEngineId.PLATFORM_MEDIA, EngineRuntimeStatus.ACTIVE, "Playing via Android MediaPlayer")
-            }
-            usingLibVlcEngine -> {
-                libVlcEngine.resume()
-                AudioEngineManager.updateEngineStatus(AudioEngineId.LIBVLC_BACKEND, EngineRuntimeStatus.ACTIVE, "Playing via libVLC")
-            }
-            else -> {
-                currentPcmEngine?.let { eng ->
-                    eng.play()
-                    AudioEngineManager.updateEngineStatus(eng.id, EngineRuntimeStatus.ACTIVE, "Playing PCM stream")
+        activeEngineId?.let { id ->
+            AudioEngineManager.updateEngineStatus(
+                id = id,
+                status = EngineRuntimeStatus.AVAILABLE,
+                detail = if (fromUser) "Paused (${id.shortName})" else "Paused — audio focus interrupted"
+            )
+        }
+        _state.update {
+            it.copy(
+                isPlaying = false,
+                statusMessage = if (fromUser) "Paused" else "Paused (interrupted)",
+                telemetry = it.telemetry.copy(engineRuntimeStatus = EngineRuntimeStatus.AVAILABLE)
+            )
+        }
+        AntuPlaybackService.startOrUpdate(context)
+    }
+
+    private fun resumeInternal(alreadyHoldingFocus: Boolean = false) {
+        val track = _state.value.currentTrack ?: return
+        if (!alreadyHoldingFocus && !hasAudioFocus.get()) {
+            when (requestAudioFocusResult()) {
+                FocusRequestOutcome.GRANTED -> {
+                    waitingForDelayedFocus.set(false)
+                }
+                FocusRequestOutcome.DELAYED -> {
+                    waitingForDelayedFocus.set(true)
+                    pausedByInterruption.set(true)
+                    _state.update { it.copy(statusMessage = "Waiting for audio focus…") }
+                    return
+                }
+                FocusRequestOutcome.FAILED -> {
+                    pausedByInterruption.set(true)
+                    _state.update { it.copy(statusMessage = "Audio focus unavailable") }
+                    return
                 }
             }
+        }
+        val outVol = effectiveOutputVolume()
+        applyEngineVolume(outVol)
+        when (activeBackendKind) {
+            BackendKind.PCM -> {
+                activePcmEngine?.play()
+                pcmPlaying.set(true)
+            }
+            BackendKind.PLATFORM -> activePlatformEngine?.resume()
+            BackendKind.LIBVLC -> activeLibVlcEngine?.resume()
+            BackendKind.NONE -> {
+                startTrack(track, startPositionMs = _state.value.positionMs.coerceAtLeast(0L))
+                return
+            }
+        }
+        activeEngineId?.let { id ->
+            AudioEngineManager.updateEngineStatus(
+                id = id,
+                status = EngineRuntimeStatus.ACTIVE,
+                detail = "Playing via ${id.shortName}"
+            )
         }
         _state.update {
             it.copy(
                 isPlaying = true,
+                isPreparing = false,
                 lastError = null,
                 statusMessage = "Playing",
                 telemetry = it.telemetry.copy(engineRuntimeStatus = EngineRuntimeStatus.ACTIVE)
             )
         }
-        notifyService()
+        AntuPlaybackService.startOrUpdate(context, allowStartFromBackground = true)
     }
 
     fun stop() {
-        val gen = playbackGeneration.incrementAndGet()
-        pausedByUser = true
-        resumeOnFocusGain = false
-        interruptedBySystem = false
-        isDucked = false
-        val prevEngine = _state.value.telemetry.activeEngine
+        pausedByUser.set(true)
+        pausedByInterruption.set(false)
+        waitingForDelayedFocus.set(false)
+        clearDucking()
+        stopActiveBackends()
+        abandonAudioFocus()
         fftAnalyzer.reset()
+        telemetrySyncQueue.clear()
+        pcmFramesWritten.set(0L)
+        pcmSeekBaseFrames.set(0L)
         _spectrum.value = FloatArray(40)
         _waveform.value = FloatArray(128)
         _state.update {
@@ -421,28 +485,24 @@ class PlaybackController(
                 )
             )
         }
-        abandonAudioFocus()
-        notifyService()
-
-        scope.launch(pipelineDispatcher) {
-            if (playbackGeneration.get() != gen) return@launch
-            stopActivePipelinesLocked()
-            AudioEngineManager.updateEngineStatus(prevEngine, EngineRuntimeStatus.AVAILABLE, "Stopped — ready")
-            AudioEngineManager.updateEngineStatus(AudioEngineId.PLATFORM_MEDIA, EngineRuntimeStatus.AVAILABLE, "Stopped — ready")
-            AudioEngineManager.updateEngineStatus(AudioEngineId.LIBVLC_BACKEND, EngineRuntimeStatus.AVAILABLE, "Stopped — ready")
-        }
+        AntuPlaybackService.stop(context)
     }
 
     fun seekTo(ms: Long) {
         val clamped = ms.coerceIn(0L, max(0L, _state.value.durationMs))
-        when {
-            usingPlatformEngine -> platformEngine.seekTo(clamped)
-            usingLibVlcEngine -> libVlcEngine.seekTo(clamped)
-            else -> seekTargetMs.set(clamped)
-        }
         fftAnalyzer.reset()
-        _spectrum.value = FloatArray(40)
-        _waveform.value = FloatArray(128)
+        telemetrySyncQueue.clear()
+        when (activeBackendKind) {
+            BackendKind.PCM -> {
+                val targetFrame = (clamped * pcmOutputRateHz.get().coerceAtLeast(1)) / 1000L
+                pcmSeekBaseFrames.set(targetFrame)
+                pcmFramesWritten.set(targetFrame)
+                pendingSeekMs.set(clamped)
+            }
+            BackendKind.PLATFORM -> activePlatformEngine?.seekTo(clamped)
+            BackendKind.LIBVLC -> activeLibVlcEngine?.seekTo(clamped)
+            BackendKind.NONE -> Unit
+        }
         _state.update {
             it.copy(
                 positionMs = clamped,
@@ -454,29 +514,17 @@ class PlaybackController(
                 )
             )
         }
-        notifyService()
     }
 
     fun skipNext() {
         val st = _state.value
         if (st.queue.isEmpty()) return
         val nextIdx = if (st.shuffleEnabled && st.queue.size > 1) {
-            st.queue.indices.filter { it != st.currentIndex }.random()
+            ((st.currentIndex + 1 + (System.nanoTime() % (st.queue.size - 1)).toInt()) % st.queue.size)
         } else {
             (st.currentIndex + 1) % st.queue.size
         }
-        val track = st.queue[nextIdx]
-        _state.update {
-            it.copy(
-                currentIndex = nextIdx,
-                currentTrack = track,
-                isPreparing = true,
-                positionMs = 0L,
-                durationMs = track.durationMs,
-                lastError = null
-            )
-        }
-        schedulePlayTrack(track, 0L)
+        playQueue(st.queue, nextIdx)
     }
 
     fun skipPrevious() {
@@ -486,19 +534,8 @@ class PlaybackController(
             seekTo(0L)
             return
         }
-        val prevIdx = if (st.currentIndex - 1 < 0) st.queue.lastIndex else st.currentIndex - 1
-        val track = st.queue[prevIdx]
-        _state.update {
-            it.copy(
-                currentIndex = prevIdx,
-                currentTrack = track,
-                isPreparing = true,
-                positionMs = 0L,
-                durationMs = track.durationMs,
-                lastError = null
-            )
-        }
-        schedulePlayTrack(track, 0L)
+        val prevIdx = if (st.currentIndex > 0) st.currentIndex - 1 else st.queue.lastIndex
+        playQueue(st.queue, prevIdx)
     }
 
     fun toggleShuffle() {
@@ -517,14 +554,57 @@ class PlaybackController(
     }
 
     fun setVolume(vol: Float) {
-        val prev = _state.value.volume
+        val prev = userVolume
         val v = if (settings.bitPerfectMode) 1.0f else vol.coerceIn(0f, 1f)
-        val effective = if (isDucked) v * 0.25f else v
-        applyOutputVolume(effective)
+        userVolume = v
+        applyEngineVolume(effectiveOutputVolume())
         _state.update { it.copy(volume = v) }
-        // Only recompute bit-perfect audit when crossing the unity-gain boundary (keeps slider scrubbing jank-free)
         if ((prev >= 0.999f) != (v >= 0.999f)) {
             refreshBitPerfectReport()
+        }
+    }
+
+    private fun effectiveOutputVolume(): Float {
+        val base = if (settings.bitPerfectMode) 1.0f else userVolume.coerceIn(0f, 1f)
+        return if (isDucked.get()) (base * DUCK_VOLUME_MULTIPLIER).coerceIn(0f, 1f) else base
+    }
+
+    private fun applyEngineVolume(vol: Float) {
+        val clamped = vol.coerceIn(0f, 1f)
+        activePcmEngine?.setVolume(clamped)
+        activePlatformEngine?.setVolume(clamped)
+        activeLibVlcEngine?.setVolume(clamped)
+    }
+
+    private fun clearDucking() {
+        if (isDucked.getAndSet(false)) {
+            applyEngineVolume(effectiveOutputVolume())
+        }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val sp = speed.coerceIn(0.5f, 2.0f)
+        activePlatformEngine?.setSpeed(sp)
+        activeLibVlcEngine?.setSpeed(sp)
+        _state.update { it.copy(playbackSpeed = sp) }
+        refreshBitPerfectReport()
+    }
+
+    fun setSleepTimer(minutes: Int?) {
+        sleepTimerJob?.cancel()
+        if (minutes == null || minutes <= 0) {
+            _state.update { it.copy(sleepTimerMinutesRemaining = null) }
+            return
+        }
+        _state.update { it.copy(sleepTimerMinutesRemaining = minutes) }
+        sleepTimerJob = scope.launch {
+            var remaining = minutes
+            while (remaining > 0) {
+                delay(60_000L)
+                remaining--
+                _state.update { it.copy(sleepTimerMinutesRemaining = if (remaining > 0) remaining else null) }
+            }
+            pause()
         }
     }
 
@@ -544,675 +624,513 @@ class PlaybackController(
         }
     }
 
-    private fun applyOutputVolume(vol: Float) {
-        val safeVol = vol.coerceIn(0f, 1f)
-        currentPcmEngine?.setVolume(safeVol)
-        platformEngine.setVolume(safeVol)
-        libVlcEngine.setVolume(safeVol)
-    }
-
-    fun setPlaybackSpeed(speed: Float) {
-        val sp = speed.coerceIn(0.5f, 2.0f)
-        _state.update { it.copy(playbackSpeed = sp) }
-        when {
-            usingPlatformEngine -> platformEngine.setSpeed(sp)
-            usingLibVlcEngine -> libVlcEngine.setSpeed(sp)
-        }
-        refreshBitPerfectReport()
-    }
-
-    fun setSleepTimer(minutes: Int?) {
-        sleepTimerJob?.cancel()
-        if (minutes == null || minutes <= 0) {
-            _state.update { it.copy(sleepTimerMinutesRemaining = null) }
-            return
-        }
-        _state.update { it.copy(sleepTimerMinutesRemaining = minutes) }
-        sleepTimerJob = scope.launch {
-            var remaining = minutes
-            while (remaining > 0) {
-                delay(60_000L)
-                remaining--
-                _state.update { it.copy(sleepTimerMinutesRemaining = if (remaining > 0) remaining else null) }
-            }
-            pause(abandonFocus = true)
-        }
-    }
-
-    fun triggerEngineResync() {
-        val st = _state.value
-        val tr = st.currentTrack ?: return
-        schedulePlayTrack(tr, st.positionMs)
-    }
-
-    /**
-     * Immediately bumps [playbackGeneration] to cancel stale callbacks/threads and dispatches
-     * teardown + start onto the single-threaded [pipelineDispatcher] off the Main thread.
-     */
-    private fun schedulePlayTrack(track: AudioTrackItem, startPositionMs: Long) {
-        val gen = playbackGeneration.incrementAndGet()
-        pausedByUser = false
-        resumeOnFocusGain = false
-        interruptedBySystem = false
-        // Signal any running PCM thread to abort immediately before the queued switch runs
-        activeStopSignal?.set(true)
-        scope.launch(pipelineDispatcher) {
-            if (playbackGeneration.get() != gen) return@launch
-            playTrackLocked(gen, track, startPositionMs.coerceAtLeast(0L))
-        }
-    }
-
-    private fun playTrackLocked(gen: Long, track: AudioTrackItem, startPositionMs: Long) {
-        stopActivePipelinesLocked()
-        if (playbackGeneration.get() != gen) return
-
-        if (!requestAudioFocus()) {
-            handlePlaybackError("Audio focus unavailable", gen)
-            return
-        }
-
-        val currentSettings = settings
-        val ext = track.fileName.substringAfterLast('.', "")
-        val chain = AudioEngineManager.buildFallbackChain(
-            preferred = currentSettings.preferredEngine,
-            fileExtension = ext,
-            isTestSignal = track.isTestSignal,
-            speed = _state.value.playbackSpeed
-        )
-        launchEngineFromChain(
-            gen = gen,
-            track = track,
-            startPositionMs = startPositionMs,
-            chain = chain,
-            currentSettings = currentSettings,
-            fallbackReason = null
-        )
-    }
-
-    private fun launchEngineFromChain(
-        gen: Long,
+    private fun startTrack(
         track: AudioTrackItem,
-        startPositionMs: Long,
-        chain: List<AudioEngineId>,
-        currentSettings: UserSettings,
-        fallbackReason: String?
+        startPositionMs: Long = 0L,
+        autoPlay: Boolean = true,
+        preserveFocus: Boolean = false,
+        statusPrefix: String? = null
     ) {
-        if (playbackGeneration.get() != gen) return
+        stopActiveBackends()
+        val mySession = sessionId.incrementAndGet()
+        fftAnalyzer.reset()
+        telemetrySyncQueue.clear()
+        pcmFramesWritten.set(0L)
+        pcmSeekBaseFrames.set(0L)
+        resampler.reset()
+        dspProcessor.resetState()
+        pendingSeekMs.set(-1L)
 
-        val resolvedEngineId = chain.firstOrNull() ?: run {
-            handlePlaybackError(fallbackReason ?: "No compatible audio engine available", gen)
-            return
-        }
-        val remaining = chain.drop(1)
-
-        AudioEngineManager.updateEngineStatus(
-            resolvedEngineId,
-            EngineRuntimeStatus.INITIALIZING,
-            "Initializing ${resolvedEngineId.displayName}…"
-        )
-
-        _state.update {
-            it.copy(
-                currentTrack = track,
-                isPreparing = true,
-                isPlaying = false,
-                positionMs = startPositionMs,
-                durationMs = track.durationMs,
-                lastError = null,
-                statusMessage = if (fallbackReason != null) {
-                    "Fallback → ${resolvedEngineId.shortName}…"
-                } else {
-                    "Initializing ${resolvedEngineId.shortName}…"
-                },
-                telemetry = it.telemetry.copy(
-                    activeEngine = resolvedEngineId,
-                    engineRuntimeStatus = EngineRuntimeStatus.INITIALIZING
-                )
-            )
-        }
-        notifyService()
-
-        when (resolvedEngineId) {
-            AudioEngineId.PLATFORM_MEDIA -> startPlatformPipeline(gen, track, startPositionMs, currentSettings, remaining, fallbackReason)
-            AudioEngineId.LIBVLC_BACKEND -> startLibVlcPipeline(gen, track, startPositionMs, currentSettings, remaining, fallbackReason)
-            else -> startPcmPipeline(gen, track, startPositionMs, resolvedEngineId, currentSettings, remaining, fallbackReason)
-        }
-    }
-
-    private fun startPlatformPipeline(
-        gen: Long,
-        track: AudioTrackItem,
-        startPosMs: Long,
-        s: UserSettings,
-        remainingFallbacks: List<AudioEngineId>,
-        fallbackReason: String?
-    ) {
-        if (playbackGeneration.get() != gen) return
-        runCatching {
-            usingPlatformEngine = true
-            usingLibVlcEngine = false
-            val rawDev = outputRouter.getRawDevice(s.preferredOutputDeviceId)
-            val vol = if (isDucked) _state.value.volume * 0.25f else _state.value.volume
-            platformEngine.prepareAndPlay(
-                uriString = track.uriString,
-                preferredDevice = rawDev,
-                volume = vol,
-                speed = _state.value.playbackSpeed
-            )
-            if (playbackGeneration.get() != gen) {
-                platformEngine.stop()
-                return
-            }
-            if (startPosMs > 0L) platformEngine.seekTo(startPosMs)
-            val outDev = outputRouter.resolveActiveDevice(s.preferredOutputDeviceId)
-            val dur = platformEngine.getDurationMs().takeIf { it > 0L } ?: track.durationMs
-            val bp = AudioEngineManager.evaluateBitPerfect(
-                bitPerfectModeEnabled = s.bitPerfectMode,
-                activeEngine = AudioEngineId.PLATFORM_MEDIA,
-                isDsdSource = track.isDsd,
-                dspProcessingActive = false,
-                resamplerMethod = ResamplerMethod.NONE,
-                sourceSampleRateHz = track.sampleRateHz,
-                outputSampleRateHz = outputRouter.getNativeSampleRateHz(),
-                sourceBitDepth = track.bitDepth,
-                outputEncodingLabel = "Platform Managed",
-                volume = _state.value.volume,
-                playbackSpeed = _state.value.playbackSpeed,
-                outputDevice = outDev,
-                androidMixerRateHz = outputRouter.getNativeSampleRateHz()
-            )
-            AudioEngineManager.updateEngineStatus(
-                AudioEngineId.PLATFORM_MEDIA,
-                EngineRuntimeStatus.ACTIVE,
-                "Playing ${track.fileName.ifBlank { track.title }}"
-            )
-            _state.update {
-                it.copy(
-                    isPreparing = false,
-                    isPlaying = true,
-                    durationMs = dur,
-                    lastError = null,
-                    statusMessage = if (fallbackReason != null) {
-                        "Playing (Platform MediaPlayer · fallback)"
-                    } else {
-                        "Playing (Platform MediaPlayer)"
-                    },
-                    telemetry = PlaybackTelemetry(
-                        activeEngine = AudioEngineId.PLATFORM_MEDIA,
-                        engineRuntimeStatus = EngineRuntimeStatus.ACTIVE,
-                        activeDecoder = AudioDecoderId.ANDROID_MEDIACODEC,
-                        decoderImplementationName = "Android MediaPlayer",
-                        sourceSampleRateHz = track.sampleRateHz,
-                        sourceBitDepth = track.bitDepth,
-                        sourceChannels = track.channels,
-                        internalSampleRateHz = track.sampleRateHz,
-                        outputSampleRateHz = outputRouter.getNativeSampleRateHz(),
-                        outputBitDepthLabel = "Platform Managed",
-                        outputChannels = track.channels,
-                        outputDeviceName = outDev?.productName ?: "System Default",
-                        outputRouteType = outDev?.type ?: OutputRouteType.SPEAKER,
-                        dsdOutputModeLabel = "—",
-                        resamplerActive = false,
-                        dspActive = false,
-                        bitPerfectReport = bp
-                    )
-                )
-            }
-            scope.launch {
-                repository.recordPlayback(track, AudioEngineId.PLATFORM_MEDIA.shortName, "MEDIA")
-                repository.logDiagnostic("ENGINE", "INFO", "Started PlatformMediaEngine for ${track.title}")
-            }
-            notifyService()
-        }.onFailure { e ->
-            if (playbackGeneration.get() != gen) return
-            usingPlatformEngine = false
-            val msg = e.message ?: "Failed to play with Platform MediaPlayer"
-            AudioEngineManager.updateEngineStatus(AudioEngineId.PLATFORM_MEDIA, EngineRuntimeStatus.ERROR, msg, msg)
-            if (s.autoDecoderFallback && remainingFallbacks.isNotEmpty()) {
-                scope.launch {
-                    repository.logDiagnostic(
-                        "FALLBACK",
-                        "WARN",
-                        "MEDIA failed ($msg); falling back to ${remainingFallbacks.first().shortName}"
-                    )
-                }
-                launchEngineFromChain(gen, track, startPosMs, remainingFallbacks, s, msg)
-            } else {
-                handlePlaybackError(msg, gen)
-            }
-        }
-    }
-
-    private fun startLibVlcPipeline(
-        gen: Long,
-        track: AudioTrackItem,
-        startPosMs: Long,
-        s: UserSettings,
-        remainingFallbacks: List<AudioEngineId>,
-        fallbackReason: String?
-    ) {
-        if (playbackGeneration.get() != gen) return
-        runCatching {
-            usingPlatformEngine = false
-            usingLibVlcEngine = true
-            val vol = if (isDucked) _state.value.volume * 0.25f else _state.value.volume
-            libVlcEngine.prepareAndPlay(
-                uriString = track.uriString,
-                volume = vol,
-                speed = _state.value.playbackSpeed,
-                startPositionMs = startPosMs
-            )
-            if (playbackGeneration.get() != gen) {
-                libVlcEngine.stop()
-                return
-            }
-            val outDev = outputRouter.resolveActiveDevice(s.preferredOutputDeviceId)
-            val dur = libVlcEngine.getDurationMs().takeIf { it > 0L } ?: track.durationMs
-            val bp = AudioEngineManager.evaluateBitPerfect(
-                bitPerfectModeEnabled = s.bitPerfectMode,
-                activeEngine = AudioEngineId.LIBVLC_BACKEND,
-                isDsdSource = track.isDsd,
-                dspProcessingActive = false,
-                resamplerMethod = ResamplerMethod.NONE,
-                sourceSampleRateHz = track.sampleRateHz,
-                outputSampleRateHz = outputRouter.getNativeSampleRateHz(),
-                sourceBitDepth = track.bitDepth,
-                outputEncodingLabel = "libVLC Managed",
-                volume = _state.value.volume,
-                playbackSpeed = _state.value.playbackSpeed,
-                outputDevice = outDev,
-                androidMixerRateHz = outputRouter.getNativeSampleRateHz()
-            )
-            AudioEngineManager.updateEngineStatus(
-                AudioEngineId.LIBVLC_BACKEND,
-                EngineRuntimeStatus.ACTIVE,
-                "Playing ${track.fileName.ifBlank { track.title }} via libVLC"
-            )
-            _state.update {
-                it.copy(
-                    isPreparing = false,
-                    isPlaying = true,
-                    durationMs = dur,
-                    lastError = null,
-                    statusMessage = if (fallbackReason != null) {
-                        "Playing (libVLC · fallback)"
-                    } else {
-                        "Playing (libVLC)"
-                    },
-                    telemetry = PlaybackTelemetry(
-                        activeEngine = AudioEngineId.LIBVLC_BACKEND,
-                        engineRuntimeStatus = EngineRuntimeStatus.ACTIVE,
-                        activeDecoder = AudioDecoderId.AUTO,
-                        decoderImplementationName = "VideoLAN libVLC (LGPL v2.1)",
-                        sourceSampleRateHz = track.sampleRateHz,
-                        sourceBitDepth = track.bitDepth,
-                        sourceChannels = track.channels,
-                        internalSampleRateHz = track.sampleRateHz,
-                        outputSampleRateHz = outputRouter.getNativeSampleRateHz(),
-                        outputBitDepthLabel = "libVLC Managed",
-                        outputChannels = track.channels,
-                        outputDeviceName = outDev?.productName ?: "System Default",
-                        outputRouteType = outDev?.type ?: OutputRouteType.SPEAKER,
-                        dsdOutputModeLabel = "—",
-                        resamplerActive = false,
-                        dspActive = false,
-                        bitPerfectReport = bp
-                    )
-                )
-            }
-            scope.launch {
-                repository.recordPlayback(track, AudioEngineId.LIBVLC_BACKEND.shortName, "VLC")
-                repository.logDiagnostic("ENGINE", "INFO", "Started LibVlcEngine for ${track.title}")
-            }
-            notifyService()
-        }.onFailure { e ->
-            if (playbackGeneration.get() != gen) return
-            usingLibVlcEngine = false
-            val msg = e.message ?: "Failed to play with libVLC"
-            AudioEngineManager.updateEngineStatus(AudioEngineId.LIBVLC_BACKEND, EngineRuntimeStatus.ERROR, msg, msg)
-            if (s.autoDecoderFallback && remainingFallbacks.isNotEmpty()) {
-                scope.launch {
-                    repository.logDiagnostic(
-                        "FALLBACK",
-                        "WARN",
-                        "VLC failed ($msg); falling back to ${remainingFallbacks.first().shortName}"
-                    )
-                }
-                launchEngineFromChain(gen, track, startPosMs, remainingFallbacks, s, msg)
-            } else {
-                handlePlaybackError(msg, gen)
-            }
-        }
-    }
-
-    private fun startPcmPipeline(
-        gen: Long,
-        track: AudioTrackItem,
-        startPosMs: Long,
-        engineId: AudioEngineId,
-        s: UserSettings,
-        remainingFallbacks: List<AudioEngineId>,
-        fallbackReason: String?
-    ) {
-        usingPlatformEngine = false
-        usingLibVlcEngine = false
-        val localStop = AtomicBoolean(false)
-        activeStopSignal = localStop
-        pausedFlag.set(false)
-        // Clear pending seek so we never double-seek right after initial decoder.seekTo(startPosMs)
-        seekTargetMs.set(-1L)
-
-        val thread = Thread({
-            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            var decoder: AudioDecoder? = null
-            var engine: AudioEngine? = null
-            var lastKnownPosMs = startPosMs
-
-            fun isCancelled(): Boolean = localStop.get() || playbackGeneration.get() != gen
-
-            try {
-                if (isCancelled()) return@Thread
-
-                val effectivePreferredDecoder = if (
-                    engineId == AudioEngineId.FFMPEG_CUSTOM &&
-                    s.preferredDecoder == AudioDecoderId.AUTO
-                ) {
-                    AudioDecoderId.FFMPEG_DECODER
-                } else {
-                    s.preferredDecoder
-                }
-                val opened = decoderManager.openTrack(
-                    context = context,
-                    track = track,
-                    preferred = effectivePreferredDecoder,
-                    allowFallback = s.autoDecoderFallback
-                )
-                decoder = opened.decoder
-                val info = opened.formatInfo
-                if (isCancelled()) return@Thread
-
-                opened.fallbackNote?.let { note ->
-                    scope.launch { repository.logDiagnostic("DECODER", "WARN", note) }
-                }
-
-                var sourceRateHz = info.sampleRateHz.coerceIn(8000, 384000)
-                val requestedRate = when {
-                    s.bitPerfectMode -> sourceRateHz
-                    s.resamplerMethod != ResamplerMethod.NONE && s.targetSampleRateHz > 0 -> s.targetSampleRateHz
-                    else -> sourceRateHz
-                }.coerceIn(8000, 384000)
-
-                engine = AudioEngineManager.createPcmEngine(engineId)
-                if (isCancelled()) return@Thread
-                currentPcmEngine = engine
-
-                val rawDev = outputRouter.getRawDevice(s.preferredOutputDeviceId)
-                val caps = engine.configureOutput(
-                    EngineOutputConfig(
-                        sampleRateHz = requestedRate,
-                        channels = 2,
-                        preferredBitDepth = s.bitDepthEncoding,
-                        sourceBitDepth = info.bitDepth,
-                        preferredDevice = rawDev,
-                        lowLatency = engineId == AudioEngineId.AUDIOTRACK_LOW_LATENCY
-                    )
-                )
-                if (isCancelled()) return@Thread
-
-                // Always drive DSP, Resampler, and playback clock at the ACTUAL negotiated HAL rate
-                // so a fallback (e.g., 96kHz -> 48kHz) never plays at wrong pitch or speed.
-                val outputRateHz = caps.sampleRateHz.coerceIn(8000, 384000)
-                var effectiveResampler = when {
-                    sourceRateHz == outputRateHz -> ResamplerMethod.NONE
-                    s.resamplerMethod != ResamplerMethod.NONE -> s.resamplerMethod
-                    else -> ResamplerMethod.CUBIC_HERMITE
-                }
-
-                val targetVol = if (s.bitPerfectMode) 1.0f else _state.value.volume
-                engine.setVolume(if (isDucked) targetVol * 0.25f else targetVol)
-                dspProcessor.configure(s.dsp, outputRateHz)
-                dspProcessor.resetState()
-                resampler.reset()
-                fftAnalyzer.reset()
-
-                if (startPosMs > 0L) {
-                    decoder.seekTo(startPosMs)
-                }
-                if (isCancelled()) return@Thread
-                engine.play()
-
-                val outDev = outputRouter.resolveActiveDevice(s.preferredOutputDeviceId)
-                val mixerRate = outputRouter.getNativeSampleRateHz()
-                val bpReport = AudioEngineManager.evaluateBitPerfect(
-                    bitPerfectModeEnabled = s.bitPerfectMode,
-                    activeEngine = engineId,
-                    isDsdSource = info.isDsd,
-                    dspProcessingActive = !s.bitPerfectMode && s.dsp.hasActiveProcessing,
-                    resamplerMethod = effectiveResampler,
-                    sourceSampleRateHz = sourceRateHz,
-                    outputSampleRateHz = outputRateHz,
-                    sourceBitDepth = info.bitDepth,
-                    outputEncodingLabel = caps.actualEncodingLabel,
-                    volume = _state.value.volume,
-                    playbackSpeed = _state.value.playbackSpeed,
-                    outputDevice = outDev,
-                    androidMixerRateHz = mixerRate
-                )
-
-                val activeDetail = when (engine) {
-                    is OboeNativeEngine -> engine.getBackendDetail()
-                    is AAudioNativeEngine -> engine.getBackendDetail()
-                    else -> "${engineId.shortName} · ${caps.actualEncodingLabel} · ${outputRateHz}Hz"
-                }
-                AudioEngineManager.updateEngineStatus(engineId, EngineRuntimeStatus.ACTIVE, activeDetail)
-
-                if (isCancelled()) return@Thread
-                _state.update {
-                    it.copy(
-                        isPreparing = false,
-                        isPlaying = true,
-                        durationMs = info.durationMs,
-                        lastError = null,
-                        statusMessage = if (fallbackReason != null) {
-                            "Playing · ${engineId.shortName} (fallback) + ${info.decoderId.shortName}"
-                        } else {
-                            "Playing · ${engineId.shortName} + ${info.decoderId.shortName}"
-                        },
-                        telemetry = PlaybackTelemetry(
-                            activeEngine = engineId,
-                            engineRuntimeStatus = EngineRuntimeStatus.ACTIVE,
-                            activeDecoder = info.decoderId,
-                            decoderImplementationName = info.implementationName,
-                            sourceSampleRateHz = sourceRateHz,
-                            sourceBitDepth = info.bitDepth,
-                            sourceChannels = info.channels,
-                            internalSampleRateHz = outputRateHz,
-                            outputSampleRateHz = outputRateHz,
-                            outputBitDepthLabel = caps.actualEncodingLabel,
-                            outputChannels = 2,
-                            outputDeviceName = outDev?.productName ?: "System Default",
-                            outputRouteType = outDev?.type ?: OutputRouteType.SPEAKER,
-                            dsdOutputModeLabel = info.dsdOutputModeLabel,
-                            resamplerActive = effectiveResampler != ResamplerMethod.NONE,
-                            resamplerMethod = effectiveResampler,
-                            dspActive = !s.bitPerfectMode && s.dsp.hasActiveProcessing,
-                            bufferFrames = caps.bufferFrames,
-                            bufferFillPercent = 100,
-                            latencyEstimateMs = caps.latencyEstimateMs,
-                            bitPerfectReport = bpReport
-                        )
-                    )
-                }
-
-                scope.launch {
-                    repository.recordPlayback(track, engineId.shortName, info.decoderId.shortName)
-                    val resampleTag = if (sourceRateHz != outputRateHz) " → ${outputRateHz}Hz (${effectiveResampler.qualityTag})" else ""
-                    repository.logDiagnostic(
-                        "PIPELINE",
-                        "INFO",
-                        "${track.title}: ${info.codec} ${sourceRateHz}Hz/${info.bitDepth}b → ${info.decoderId.shortName} → ${engineId.shortName} (${caps.actualEncodingLabel})$resampleTag"
-                    )
-                }
-                notifyService()
-
-                val chunkFrames = if (engineId == AudioEngineId.AUDIOTRACK_LOW_LATENCY) 512 else 1024
-                val readBuf = FloatArray(chunkFrames * 2)
-                var playedFrames = (startPosMs * outputRateHz) / 1000L
-                var lastUiUpdate = 0L
-                var consecutiveWriteErrors = 0
-
-                while (!isCancelled()) {
-                    val seekReq = seekTargetMs.getAndSet(-1L)
-                    if (seekReq >= 0L) {
-                        decoder.seekTo(seekReq)
-                        resampler.reset()
-                        fftAnalyzer.reset()
-                        engine.flush()
-                        playedFrames = (seekReq * outputRateHz) / 1000L
-                        lastKnownPosMs = seekReq
-                        consecutiveWriteErrors = 0
+        startJob = scope.launch(Dispatchers.IO) {
+            if (autoPlay && !preserveFocus && !hasAudioFocus.get()) {
+                when (requestAudioFocusResult()) {
+                    FocusRequestOutcome.GRANTED -> {
+                        waitingForDelayedFocus.set(false)
                     }
-
-                    if (pausedFlag.get()) {
-                        Thread.sleep(24)
-                        consecutiveWriteErrors = 0
-                        continue
-                    }
-
-                    val framesRead = decoder.readFrames(readBuf, chunkFrames)
-                    if (framesRead < 0) {
-                        if (!isCancelled()) {
-                            scope.launch { onTrackFinished(gen) }
+                    FocusRequestOutcome.DELAYED -> {
+                        waitingForDelayedFocus.set(true)
+                        pausedByInterruption.set(true)
+                        _state.update {
+                            it.copy(
+                                isPreparing = false,
+                                isPlaying = false,
+                                statusMessage = "Waiting for audio focus…"
+                            )
                         }
-                        break
+                        return@launch
                     }
-                    if (framesRead == 0) {
-                        Thread.sleep(5)
-                        continue
+                    FocusRequestOutcome.FAILED -> {
+                        _state.update {
+                            it.copy(
+                                isPreparing = false,
+                                isPlaying = false,
+                                statusMessage = "Audio focus unavailable"
+                            )
+                        }
+                        return@launch
                     }
+                }
+            }
 
-                    // Detect mid-stream MediaCodec INFO_OUTPUT_FORMAT_CHANGED sample rate updates
-                    if (decoder is MediaCodecDecoder) {
-                        val liveSrcRate = decoder.currentSampleRateHz
-                        if (liveSrcRate in 8000..384000 && liveSrcRate != sourceRateHz) {
-                            sourceRateHz = liveSrcRate
-                            effectiveResampler = when {
-                                sourceRateHz == outputRateHz -> ResamplerMethod.NONE
-                                settings.resamplerMethod != ResamplerMethod.NONE -> settings.resamplerMethod
-                                else -> ResamplerMethod.CUBIC_HERMITE
+            val curSettings = settings
+            val vol = effectiveOutputVolume()
+            val speed = _state.value.playbackSpeed
+            val ext = track.fileName.substringAfterLast('.', track.container.lowercase())
+            val chain = AudioEngineManager.buildFallbackChain(
+                preferred = curSettings.preferredEngine,
+                fileExtension = ext,
+                isTestSignal = track.isTestSignal,
+                speed = speed
+            )
+            val rawDevice = outputRouter.getRawDevice(curSettings.preferredOutputDeviceId)
+            val outDev = outputRouter.resolveActiveDevice(curSettings.preferredOutputDeviceId)
+            val errors = mutableListOf<String>()
+
+            val testSignalEngineNote = if (track.isTestSignal &&
+                (curSettings.preferredEngine == AudioEngineId.PLATFORM_MEDIA ||
+                    curSettings.preferredEngine == AudioEngineId.LIBVLC_BACKEND)
+            ) {
+                "Reference signal requires direct PCM (${curSettings.preferredEngine.shortName} bypassed)"
+            } else null
+
+            for (engineId in chain) {
+                if (mySession != sessionId.get()) return@launch
+                try {
+                    when (engineId) {
+                        AudioEngineId.PLATFORM_MEDIA -> {
+                            val engine = AudioEngineManager.createPlatformEngine(context)
+                            engine.setCallbacks(
+                                onComplete = { if (mySession == sessionId.get()) handleTrackEnded() },
+                                onError = { msg -> if (mySession == sessionId.get()) handlePlaybackError(msg) }
+                            )
+                            engine.prepareAndPlay(
+                                uriString = track.uriString,
+                                preferredDevice = rawDevice,
+                                volume = vol,
+                                speed = speed,
+                                startPositionMs = startPositionMs,
+                                autoPlay = autoPlay
+                            )
+                            if (mySession != sessionId.get()) {
+                                runCatching { engine.stop() }
+                                return@launch
                             }
-                            resampler.reset()
-                            _state.update { st ->
-                                st.copy(
-                                    telemetry = st.telemetry.copy(
-                                        sourceSampleRateHz = sourceRateHz,
-                                        resamplerActive = effectiveResampler != ResamplerMethod.NONE,
-                                        resamplerMethod = effectiveResampler
-                                    )
+                            synchronized(backendLock) {
+                                activePlatformEngine = engine
+                                activeBackendKind = BackendKind.PLATFORM
+                                activeEngineId = engineId
+                            }
+                            val dur = engine.getDurationMs().takeIf { it > 0L } ?: track.durationMs
+                            val sr = track.sampleRateHz.takeIf { it > 0 } ?: outputRouter.getNativeSampleRateHz()
+                            val nativeSr = outputRouter.getNativeSampleRateHz()
+                            updateStartedState(
+                                track = track,
+                                durationMs = dur,
+                                startPositionMs = startPositionMs,
+                                engineId = engineId,
+                                decoderId = AudioDecoderId.ANDROID_MEDIACODEC,
+                                decoderName = "Android MediaPlayer",
+                                sourceSr = sr,
+                                internalSr = sr,
+                                outputSr = nativeSr,
+                                outputLabel = "Platform Managed",
+                                bufferFrames = 0,
+                                latencyMs = 0,
+                                autoPlay = autoPlay,
+                                isPcmBackend = false,
+                                statusOverride = statusPrefix
+                            )
+                            if (autoPlay) {
+                                repository.recordPlayback(track, engineId.shortName, "MEDIA")
+                            }
+                            AntuPlaybackService.startOrUpdate(context, allowStartFromBackground = autoPlay)
+                            return@launch
+                        }
+                        AudioEngineId.LIBVLC_BACKEND -> {
+                            val engine = AudioEngineManager.createLibVlcEngine(context)
+                            engine.setCallbacks(
+                                onComplete = { if (mySession == sessionId.get()) handleTrackEnded() },
+                                onError = { msg -> if (mySession == sessionId.get()) handlePlaybackError(msg) }
+                            )
+                            engine.prepareAndPlay(
+                                uriString = track.uriString,
+                                volume = vol,
+                                speed = speed,
+                                startPositionMs = startPositionMs,
+                                autoPlay = autoPlay
+                            )
+                            if (mySession != sessionId.get()) {
+                                runCatching { engine.stop() }
+                                return@launch
+                            }
+                            synchronized(backendLock) {
+                                activeLibVlcEngine = engine
+                                activeBackendKind = BackendKind.LIBVLC
+                                activeEngineId = engineId
+                            }
+                            val dur = engine.getDurationMs().takeIf { it > 0L } ?: track.durationMs
+                            val sr = track.sampleRateHz.takeIf { it > 0 } ?: outputRouter.getNativeSampleRateHz()
+                            val nativeSr = outputRouter.getNativeSampleRateHz()
+                            updateStartedState(
+                                track = track,
+                                durationMs = dur,
+                                startPositionMs = startPositionMs,
+                                engineId = engineId,
+                                decoderId = AudioDecoderId.ANDROID_MEDIACODEC,
+                                decoderName = "libVLC 3.6.5",
+                                sourceSr = sr,
+                                internalSr = sr,
+                                outputSr = nativeSr,
+                                outputLabel = "libVLC OpenSL",
+                                bufferFrames = 0,
+                                latencyMs = 0,
+                                autoPlay = autoPlay,
+                                isPcmBackend = false,
+                                statusOverride = statusPrefix
+                            )
+                            if (autoPlay) {
+                                repository.recordPlayback(track, engineId.shortName, "VLC")
+                            }
+                            AntuPlaybackService.startOrUpdate(context, allowStartFromBackground = autoPlay)
+                            return@launch
+                        }
+                        else -> {
+                            val effectiveDecoderPref = if (
+                                engineId == AudioEngineId.FFMPEG_CUSTOM &&
+                                curSettings.preferredDecoder == AudioDecoderId.AUTO &&
+                                !track.isTestSignal
+                            ) {
+                                AudioDecoderId.FFMPEG_DECODER
+                            } else {
+                                curSettings.preferredDecoder
+                            }
+                            val openResult = decoderManager.openTrack(
+                                context = context,
+                                track = track,
+                                preferred = effectiveDecoderPref,
+                                allowFallback = curSettings.autoDecoderFallback
+                            )
+                            val dec = openResult.decoder
+                            val info = openResult.formatInfo
+                            val targetSr = when {
+                                curSettings.bitPerfectMode || curSettings.resamplerMethod == ResamplerMethod.NONE -> info.sampleRateHz
+                                curSettings.targetSampleRateHz > 0 -> curSettings.targetSampleRateHz
+                                else -> info.sampleRateHz
+                            }
+                            val engine = AudioEngineManager.createPcmEngine(engineId)
+                            val caps = engine.configureOutput(
+                                EngineOutputConfig(
+                                    sampleRateHz = targetSr,
+                                    channels = 2,
+                                    preferredBitDepth = curSettings.bitDepthEncoding,
+                                    sourceBitDepth = info.bitDepth,
+                                    preferredDevice = rawDevice,
+                                    lowLatency = engineId == AudioEngineId.AUDIOTRACK_LOW_LATENCY ||
+                                        engineId == AudioEngineId.OBOE_NATIVE ||
+                                        engineId == AudioEngineId.AAUDIO_NATIVE
                                 )
+                            )
+                            if (mySession != sessionId.get()) {
+                                runCatching { dec.close() }
+                                runCatching { engine.release() }
+                                return@launch
                             }
+                            engine.setVolume(vol)
+                            if (startPositionMs > 0L) {
+                                runCatching { dec.seekTo(startPositionMs) }
+                            }
+                            dspProcessor.configure(curSettings.dsp, caps.sampleRateHz)
+                            synchronized(backendLock) {
+                                activeDecoder = dec
+                                activePcmEngine = engine
+                                activeBackendKind = BackendKind.PCM
+                                activeEngineId = caps.id
+                            }
+                            pcmPlaying.set(autoPlay)
+                            if (autoPlay) {
+                                engine.play()
+                            }
+
+                            val dur = info.durationMs.takeIf { it > 0L } ?: track.durationMs
+                            val combinedStatus = listOfNotNull(
+                                testSignalEngineNote,
+                                openResult.fallbackNote,
+                                statusPrefix
+                            ).joinToString(" · ").ifBlank { null }
+                            updateStartedState(
+                                track = track,
+                                durationMs = dur,
+                                startPositionMs = startPositionMs,
+                                engineId = caps.id,
+                                decoderId = info.decoderId,
+                                decoderName = info.implementationName,
+                                sourceSr = info.sampleRateHz,
+                                internalSr = targetSr,
+                                outputSr = caps.sampleRateHz,
+                                outputLabel = caps.actualEncodingLabel,
+                                bufferFrames = caps.bufferFrames,
+                                latencyMs = caps.latencyEstimateMs,
+                                autoPlay = autoPlay,
+                                isPcmBackend = true,
+                                statusOverride = combinedStatus
+                            )
+                            if (autoPlay) {
+                                repository.recordPlayback(track, caps.id.shortName, info.decoderId.shortName)
+                            }
+                            AntuPlaybackService.startOrUpdate(context, allowStartFromBackground = autoPlay)
+
+                            launchPcmLoop(
+                                mySession = mySession,
+                                track = track,
+                                decoder = dec,
+                                engine = engine,
+                                srcRate = info.sampleRateHz,
+                                dstRate = caps.sampleRateHz,
+                                startPositionMs = startPositionMs
+                            )
+                            return@launch
                         }
                     }
-
-                    val liveSettings = settings
-                    val (pcmBuf, pcmFrames) = if (effectiveResampler != ResamplerMethod.NONE) {
-                        resampler.resample(readBuf, framesRead, sourceRateHz, outputRateHz, effectiveResampler)
-                    } else {
-                        readBuf to framesRead
+                } catch (t: Throwable) {
+                    val msg = "${engineId.shortName}: ${t.message ?: t::class.java.simpleName}"
+                    Log.w(TAG, "Engine start failed: $msg")
+                    AudioEngineManager.updateEngineStatus(engineId, EngineRuntimeStatus.ERROR, msg, msg)
+                    errors.add(msg)
+                    synchronized(backendLock) {
+                        runCatching { activeDecoder?.close() }
+                        runCatching { activePcmEngine?.release() }
+                        activeDecoder = null
+                        activePcmEngine = null
+                        activeBackendKind = BackendKind.NONE
+                        activeEngineId = null
                     }
-                    if (pcmFrames <= 0) continue
+                }
+            }
 
-                    val meters = dspProcessor.process(
-                        stereoBuffer = pcmBuf,
-                        frameCount = pcmFrames,
-                        trackReplayGainDb = track.replayGainDb,
-                        bitPerfectBypass = liveSettings.bitPerfectMode
-                    )
+            if (mySession == sessionId.get()) {
+                handlePlaybackError(errors.joinToString(" | ").ifBlank { "Unable to play track" })
+            }
+        }
+    }
 
-                    fftAnalyzer.pushStereo(pcmBuf, pcmFrames, meters)
-                    val written = engine.writeStereoFloat(pcmBuf, pcmFrames)
-                    if (written < 0) {
-                        if (!isCancelled()) {
-                            throw IllegalStateException("${engineId.shortName} write error ($written) — output disconnected")
+    private fun launchPcmLoop(
+        mySession: Long,
+        track: AudioTrackItem,
+        decoder: AudioDecoder,
+        engine: AudioEngine,
+        srcRate: Int,
+        dstRate: Int,
+        startPositionMs: Long
+    ) {
+        val thread = Thread({
+            val decodeBuf = FloatArray(1024 * 2)
+            var framesWrittenTotal = (startPositionMs * dstRate) / 1000L
+            pcmOutputRateHz.set(dstRate.coerceAtLeast(1))
+            pcmSeekBaseFrames.set(framesWrittenTotal)
+            pcmFramesWritten.set(framesWrittenTotal)
+            telemetrySyncQueue.clear()
+            var lastKnownSrcRate = srcRate
+            var consecutiveWriteErrors = 0
+            try {
+                while (mySession == sessionId.get() && !Thread.currentThread().isInterrupted) {
+                    val seekTarget = pendingSeekMs.getAndSet(-1L)
+                    if (seekTarget >= 0L) {
+                        runCatching { decoder.seekTo(seekTarget) }
+                        engine.flush()
+                        resampler.reset()
+                        dspProcessor.resetState()
+                        fftAnalyzer.reset()
+                        telemetrySyncQueue.clear()
+                        framesWrittenTotal = (seekTarget * dstRate) / 1000L
+                        pcmSeekBaseFrames.set(framesWrittenTotal)
+                        pcmFramesWritten.set(framesWrittenTotal)
+                    }
+
+                    if (!pcmPlaying.get()) {
+                        Thread.sleep(25L)
+                        continue
+                    }
+
+                    val readFrames = decoder.readFrames(decodeBuf, 1024)
+                    if (readFrames < 0) {
+                        if (mySession == sessionId.get()) {
+                            scope.launch { handleTrackEnded() }
                         }
                         break
                     }
-                    if (written == 0 && !pausedFlag.get() && !isCancelled()) {
-                        consecutiveWriteErrors++
-                        if (consecutiveWriteErrors >= 5) {
-                            throw IllegalStateException("${engineId.shortName} output stream disconnected or stalled")
-                        }
-                        Thread.sleep(10)
+                    if (readFrames == 0) {
+                        Thread.sleep(4L)
                         continue
                     }
-                    consecutiveWriteErrors = 0
-                    playedFrames += written
 
-                    val now = System.currentTimeMillis()
-                    if (now - lastUiUpdate > 100L) {
-                        lastUiUpdate = now
-                        val posMs = (playedFrames * 1000L) / outputRateHz
-                        lastKnownPosMs = posMs
-                        val underruns = engine.getUnderrunCount()
-                        _state.update { st ->
-                            val clampedPos = if (st.durationMs > 0L) posMs.coerceIn(0L, st.durationMs) else posMs.coerceAtLeast(0L)
-                            st.copy(
-                                positionMs = clampedPos,
-                                telemetry = st.telemetry.copy(
-                                    underrunCount = underruns,
-                                    dspActive = !liveSettings.bitPerfectMode && liveSettings.dsp.hasActiveProcessing
+                    val liveSrcRate = if (decoder is MediaCodecDecoder) {
+                        decoder.currentSampleRateHz.takeIf { it >= 8000 } ?: lastKnownSrcRate
+                    } else {
+                        lastKnownSrcRate
+                    }
+                    if (liveSrcRate != lastKnownSrcRate) {
+                        lastKnownSrcRate = liveSrcRate
+                        resampler.reset()
+                        _state.update { cur ->
+                            cur.copy(
+                                telemetry = cur.telemetry.copy(
+                                    sourceSampleRateHz = liveSrcRate,
+                                    resamplerActive = liveSrcRate != dstRate && !settings.bitPerfectMode
                                 )
                             )
                         }
+                    }
+
+                    val curSettings = settings
+                    val activeResampler = if (!curSettings.bitPerfectMode && liveSrcRate != dstRate) {
+                        if (curSettings.resamplerMethod != ResamplerMethod.NONE) curSettings.resamplerMethod
+                        else ResamplerMethod.LINEAR
+                    } else {
+                        ResamplerMethod.NONE
+                    }
+
+                    val (resampledBuf, outFrames) = resampler.resample(
+                        input = decodeBuf,
+                        inFrames = readFrames,
+                        srcRate = liveSrcRate,
+                        dstRate = dstRate,
+                        method = activeResampler
+                    )
+                    if (outFrames <= 0) continue
+
+                    val bypassDsp = curSettings.bitPerfectMode || !curSettings.dsp.hasActiveProcessing
+                    val meters = dspProcessor.process(
+                        stereoBuffer = resampledBuf,
+                        frameCount = outFrames,
+                        trackReplayGainDb = track.replayGainDb,
+                        bitPerfectBypass = bypassDsp
+                    )
+                    fftAnalyzer.pushStereo(resampledBuf, outFrames, meters, sampleRateHz = dstRate)
+                    val chunkSpectrum = fftAnalyzer.snapshotSpectrum()
+                    val chunkWaveform = fftAnalyzer.snapshotWaveform()
+
+                    val written = engine.writeStereoFloat(resampledBuf, outFrames)
+                    if (written > 0) {
+                        consecutiveWriteErrors = 0
+                        framesWrittenTotal += written
+                        pcmFramesWritten.set(framesWrittenTotal)
+                        telemetrySyncQueue.push(
+                            endFrame = framesWrittenTotal,
+                            spectrum = chunkSpectrum,
+                            waveform = chunkWaveform,
+                            meters = meters
+                        )
+                    } else if (written < 0) {
+                        consecutiveWriteErrors++
+                        Log.w(TAG, "PCM write error code=$written (attempt $consecutiveWriteErrors/$MAX_PCM_WRITE_ERRORS)")
+                        if (consecutiveWriteErrors >= MAX_PCM_WRITE_ERRORS) {
+                            if (mySession == sessionId.get()) {
+                                scope.launch { handlePlaybackError("Audio output disconnected (code=$written)") }
+                            }
+                            break
+                        }
+                        Thread.sleep(15L)
+                    } else if (!pcmPlaying.get()) {
+                        Thread.sleep(20L)
                     }
                 }
             } catch (_: InterruptedException) {
-                // Clean cancellation during track switch / stop
+                // Normal cancellation
             } catch (t: Throwable) {
-                if (!isCancelled()) {
-                    val msg = t.message ?: "Playback pipeline error"
-                    AudioEngineManager.updateEngineStatus(engineId, EngineRuntimeStatus.ERROR, msg, msg)
-                    val canFallback = s.autoDecoderFallback && remainingFallbacks.isNotEmpty()
-                    if (canFallback) {
-                        val nextEngine = remainingFallbacks.first()
-                        val resumeAt = lastKnownPosMs
-                        scope.launch(pipelineDispatcher) {
-                            if (playbackGeneration.get() != gen) return@launch
-                            repository.logDiagnostic(
-                                "FALLBACK",
-                                "WARN",
-                                "${engineId.shortName} failed ($msg); falling back to ${nextEngine.shortName}"
-                            )
-                            launchEngineFromChain(gen, track, resumeAt, remainingFallbacks, s, msg)
-                        }
-                    } else {
-                        handlePlaybackError(msg, gen)
-                    }
+                if (mySession == sessionId.get()) {
+                    scope.launch { handlePlaybackError(t.message ?: "PCM playback error") }
                 }
-            } finally {
-                // Pipeline thread owns cleanup of its own decoder and engine — prevents use-after-free
-                if (currentPcmEngine === engine) currentPcmEngine = null
-                runCatching { decoder?.close() }
-                runCatching { engine?.release() }
-                if (activeThread === Thread.currentThread()) activeThread = null
-                if (activeStopSignal === localStop) activeStopSignal = null
             }
-        }, "AntuAudio-Pipeline")
-        activeThread = thread
+        }, "AntuPcmEngine-$mySession").apply {
+            priority = Thread.MAX_PRIORITY - 1
+            isDaemon = true
+        }
+        playbackThread = thread
         thread.start()
     }
 
-    private fun onTrackFinished(gen: Long) {
-        if (playbackGeneration.get() != gen) return
+    private fun updateStartedState(
+        track: AudioTrackItem,
+        durationMs: Long,
+        startPositionMs: Long,
+        engineId: AudioEngineId,
+        decoderId: AudioDecoderId,
+        decoderName: String,
+        sourceSr: Int,
+        internalSr: Int,
+        outputSr: Int,
+        outputLabel: String,
+        bufferFrames: Int,
+        latencyMs: Int,
+        autoPlay: Boolean = true,
+        isPcmBackend: Boolean = true,
+        statusOverride: String? = null
+    ) {
+        val outDev = outputRouter.resolveActiveDevice(settings.preferredOutputDeviceId)
+        val nativeSr = outputRouter.getNativeSampleRateHz()
+        val effectiveDspActive = isPcmBackend && !settings.bitPerfectMode && settings.dsp.hasActiveProcessing
+        val bp = AudioEngineManager.evaluateBitPerfect(
+            bitPerfectModeEnabled = settings.bitPerfectMode,
+            activeEngine = engineId,
+            isDsdSource = track.isDsd,
+            dspProcessingActive = effectiveDspActive,
+            resamplerMethod = settings.resamplerMethod,
+            sourceSampleRateHz = sourceSr,
+            outputSampleRateHz = outputSr,
+            sourceBitDepth = track.bitDepth.takeIf { it > 0 } ?: 16,
+            outputEncodingLabel = outputLabel,
+            volume = _state.value.volume,
+            playbackSpeed = _state.value.playbackSpeed,
+            outputDevice = outDev,
+            androidMixerRateHz = nativeSr
+        )
+        AudioEngineManager.updateEngineStatus(
+            id = engineId,
+            status = if (autoPlay) EngineRuntimeStatus.ACTIVE else EngineRuntimeStatus.AVAILABLE,
+            detail = "${if (autoPlay) "Playing" else "Ready (paused)"} · ${outputSr}Hz · $outputLabel · ${decoderId.shortName}"
+        )
+        _state.update { cur ->
+            cur.copy(
+                currentTrack = track,
+                isPlaying = autoPlay,
+                isPreparing = false,
+                positionMs = startPositionMs,
+                durationMs = durationMs,
+                lastError = null,
+                statusMessage = statusOverride ?: if (autoPlay) "Playing (${engineId.shortName})" else "Ready (${engineId.shortName})",
+                telemetry = PlaybackTelemetry(
+                    activeEngine = engineId,
+                    engineRuntimeStatus = if (autoPlay) EngineRuntimeStatus.ACTIVE else EngineRuntimeStatus.AVAILABLE,
+                    activeDecoder = decoderId,
+                    decoderImplementationName = decoderName,
+                    sourceSampleRateHz = sourceSr,
+                    sourceBitDepth = track.bitDepth.takeIf { it > 0 } ?: 16,
+                    sourceChannels = track.channels.takeIf { it > 0 } ?: 2,
+                    internalSampleRateHz = internalSr,
+                    outputSampleRateHz = outputSr,
+                    outputBitDepthLabel = outputLabel,
+                    outputChannels = 2,
+                    outputDeviceName = outDev?.productName ?: "System Default",
+                    outputRouteType = outDev?.type ?: OutputRouteType.SPEAKER,
+                    resamplerActive = isPcmBackend && sourceSr != outputSr && !settings.bitPerfectMode,
+                    resamplerMethod = settings.resamplerMethod,
+                    dspActive = effectiveDspActive,
+                    bufferFrames = bufferFrames,
+                    latencyEstimateMs = latencyMs,
+                    bitPerfectReport = bp
+                )
+            )
+        }
+    }
+
+    private fun handleTrackEnded() {
         val st = _state.value
+        val curTrack = st.currentTrack
         when {
-            st.repeatMode == RepeatMode.ONE && st.currentTrack != null -> {
-                schedulePlayTrack(st.currentTrack, 0L)
+            curTrack?.isTestSignal == true || st.repeatMode == RepeatMode.ONE -> {
+                curTrack?.let { startTrack(it, 0L) }
             }
-            st.currentTrack?.isTestSignal == true -> {
-                schedulePlayTrack(st.currentTrack, 0L)
-            }
-            st.queue.size > 1 && (st.currentIndex < st.queue.lastIndex || st.repeatMode == RepeatMode.ALL || st.shuffleEnabled) -> {
+            st.queue.isNotEmpty() && (st.currentIndex < st.queue.lastIndex || st.repeatMode == RepeatMode.ALL) -> {
                 skipNext()
             }
             else -> {
@@ -1221,178 +1139,241 @@ class PlaybackController(
         }
     }
 
-    private fun handlePlaybackError(message: String, gen: Long) {
-        if (playbackGeneration.get() != gen) return
-        scope.launch {
-            repository.logDiagnostic("ERROR", "ERROR", message)
+    private fun handlePlaybackError(message: String) {
+        pcmPlaying.set(false)
+        activeEngineId?.let { id ->
+            AudioEngineManager.updateEngineStatus(id, EngineRuntimeStatus.ERROR, message, message)
         }
         _state.update {
             it.copy(
                 isPlaying = false,
                 isPreparing = false,
                 lastError = message,
-                statusMessage = "Error: $message"
+                statusMessage = "Error: $message",
+                telemetry = it.telemetry.copy(engineRuntimeStatus = EngineRuntimeStatus.ERROR)
             )
         }
-        notifyService()
+        scope.launch(Dispatchers.IO) {
+            repository.logDiagnostic("PLAYER", "ERROR", message)
+        }
     }
 
-    /**
-     * Stops active pipelines without unsafely releasing the PCM AudioEngine from underneath
-     * a still-running pipeline thread (the thread releases its own resources in `finally`).
-     * Must be invoked on [pipelineDispatcher].
-     */
-    private fun stopActivePipelinesLocked() {
-        activeStopSignal?.set(true)
-        pausedFlag.set(false)
-        runCatching { currentPcmEngine?.stop() }
-        val t = activeThread
-        if (t != null && t !== Thread.currentThread()) {
-            t.interrupt()
-            runCatching { t.join(500) }
+    private fun stopActiveBackends() {
+        val threadToJoin: Thread?
+        val decoderToClose: AudioDecoder?
+        val pcmToRelease: AudioEngine?
+        val platformToStop: PlatformMediaEngine?
+        val vlcToStop: LibVlcEngine?
+        val prevEngineId: AudioEngineId?
+
+        synchronized(backendLock) {
+            sessionId.incrementAndGet()
+            pcmPlaying.set(false)
+            startJob?.cancel()
+            startJob = null
+            threadToJoin = playbackThread
+            playbackThread = null
+            decoderToClose = activeDecoder
+            activeDecoder = null
+            pcmToRelease = activePcmEngine
+            activePcmEngine = null
+            platformToStop = activePlatformEngine
+            activePlatformEngine = null
+            vlcToStop = activeLibVlcEngine
+            activeLibVlcEngine = null
+            prevEngineId = activeEngineId
+            activeEngineId = null
+            activeBackendKind = BackendKind.NONE
         }
-        // Only fall back to direct cleanup if no pipeline thread is left running
-        if (t == null || !t.isAlive) {
-            activeThread = null
-            activeStopSignal = null
-            runCatching { currentPcmEngine?.release() }
-            currentPcmEngine = null
+
+        // Stop active engine first so blocking write() unblocks immediately, then join thread
+        // BEFORE closing decoder / releasing native handles (prevents native SIGSEGV on hot-switch).
+        runCatching { pcmToRelease?.stop() }
+        threadToJoin?.interrupt()
+        if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
+            runCatching { threadToJoin.join(350L) }
         }
-        runCatching { platformEngine.stop() }
-        runCatching { libVlcEngine.stop() }
-        usingPlatformEngine = false
-        usingLibVlcEngine = false
+        runCatching { decoderToClose?.close() }
+        runCatching { pcmToRelease?.release() }
+        runCatching { platformToStop?.stop() }
+        runCatching { vlcToStop?.stop() }
+        prevEngineId?.let { id ->
+            val currentStatus = AudioEngineManager.getStatus(id).status
+            if (currentStatus == EngineRuntimeStatus.ACTIVE) {
+                AudioEngineManager.updateEngineStatus(id, EngineRuntimeStatus.AVAILABLE, "${id.shortName} ready")
+            }
+        }
+    }
+
+    private enum class FocusRequestOutcome { GRANTED, DELAYED, FAILED }
+
+    private fun requestAudioFocusResult(): FocusRequestOutcome {
+        val am = audioManager ?: run {
+            hasAudioFocus.set(true)
+            return FocusRequestOutcome.GRANTED
+        }
+        val result = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAcceptsDelayedFocusGain(true)
+                    .setWillPauseWhenDucked(false)
+                    .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
+                    .build()
+                    .also { audioFocusRequest = it }
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    audioFocusListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN
+                )
+            }
+        }.getOrElse { err ->
+            Log.e(TAG, "AudioFocus request threw exception", err)
+            AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        }
+        return when (result) {
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                hasAudioFocus.set(true)
+                waitingForDelayedFocus.set(false)
+                FocusRequestOutcome.GRANTED
+            }
+            AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                hasAudioFocus.set(false)
+                waitingForDelayedFocus.set(true)
+                FocusRequestOutcome.DELAYED
+            }
+            else -> {
+                hasAudioFocus.set(false)
+                FocusRequestOutcome.FAILED
+            }
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        hasAudioFocus.set(false)
+        waitingForDelayedFocus.set(false)
+        clearDucking()
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { runCatching { am.abandonAudioFocusRequest(it) } }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { am.abandonAudioFocus(audioFocusListener) }
+        }
     }
 
     private fun refreshBitPerfectReport() {
-        val st = _state.value
-        val tel = st.telemetry
-        if (tel.sourceSampleRateHz <= 0) return
+        val cur = _state.value
+        val track = cur.currentTrack ?: return
         val outDev = outputRouter.resolveActiveDevice(settings.preferredOutputDeviceId)
+        val nativeSr = outputRouter.getNativeSampleRateHz()
+        val isPcm = activeBackendKind == BackendKind.PCM
+        val effectiveDspActive = isPcm && !settings.bitPerfectMode && settings.dsp.hasActiveProcessing
         val bp = AudioEngineManager.evaluateBitPerfect(
             bitPerfectModeEnabled = settings.bitPerfectMode,
-            activeEngine = tel.activeEngine,
-            isDsdSource = st.currentTrack?.isDsd == true,
-            dspProcessingActive = !settings.bitPerfectMode && settings.dsp.hasActiveProcessing,
-            resamplerMethod = tel.resamplerMethod,
-            sourceSampleRateHz = tel.sourceSampleRateHz,
-            outputSampleRateHz = tel.outputSampleRateHz,
-            sourceBitDepth = tel.sourceBitDepth,
-            outputEncodingLabel = tel.outputBitDepthLabel,
-            volume = st.volume,
-            playbackSpeed = st.playbackSpeed,
+            activeEngine = cur.telemetry.activeEngine,
+            isDsdSource = track.isDsd,
+            dspProcessingActive = effectiveDspActive,
+            resamplerMethod = settings.resamplerMethod,
+            sourceSampleRateHz = cur.telemetry.sourceSampleRateHz,
+            outputSampleRateHz = cur.telemetry.outputSampleRateHz,
+            sourceBitDepth = cur.telemetry.sourceBitDepth.takeIf { it > 0 } ?: 16,
+            outputEncodingLabel = cur.telemetry.outputBitDepthLabel,
+            volume = cur.volume,
+            playbackSpeed = cur.playbackSpeed,
             outputDevice = outDev,
-            androidMixerRateHz = outputRouter.getNativeSampleRateHz()
+            androidMixerRateHz = nativeSr
         )
         _state.update {
             it.copy(
                 telemetry = it.telemetry.copy(
                     outputDeviceName = outDev?.productName ?: "System Default",
                     outputRouteType = outDev?.type ?: OutputRouteType.SPEAKER,
-                    dspActive = !settings.bitPerfectMode && settings.dsp.hasActiveProcessing,
+                    dspActive = effectiveDspActive,
                     bitPerfectReport = bp
                 )
             )
         }
     }
 
-    /**
-     * Audio-synced telemetry ticker: publishes spectrum, waveform, and stereo dB meters together
-     * from the exact same latency-compensated frame at ~60 Hz during active playback, and backs
-     * off to a low-power 150 ms sleep when paused/stopped.
-     */
     private fun startTelemetryTicker() {
-        meterTickerJob?.cancel()
-        meterTickerJob = scope.launch {
+        tickerJob?.cancel()
+        tickerJob = scope.launch {
             var decayFrames = 0
-            while (true) {
+            while (isActive) {
                 val st = _state.value
                 if (st.isPlaying) {
                     decayFrames = 24
-                    when {
-                        usingPlatformEngine -> {
-                            val pos = platformEngine.getCurrentPositionMs()
-                            val clamped = if (st.durationMs > 0L) pos.coerceIn(0L, st.durationMs) else pos
-                            fftAnalyzer.decay()
-                            _spectrum.value = fftAnalyzer.snapshotSpectrum()
-                            _waveform.value = fftAnalyzer.snapshotWaveform()
-                            _state.update {
-                                it.copy(
-                                    positionMs = clamped,
-                                    telemetry = it.telemetry.copy(
-                                        peakLeftDb = -96f,
-                                        peakRightDb = -96f,
-                                        rmsLeftDb = -96f,
-                                        rmsRightDb = -96f
-                                    )
-                                )
+                    val pos: Long
+                    val meters: com.example.audio.dsp.SignalMeterReading
+                    when (activeBackendKind) {
+                        BackendKind.PCM -> {
+                            val pcmEngine = activePcmEngine
+                            val queued = pcmEngine?.getQueuedFrames() ?: 0
+                            val sr = pcmOutputRateHz.get().coerceAtLeast(1)
+                            val written = pcmFramesWritten.get()
+                            val seekBase = pcmSeekBaseFrames.get()
+                            val audibleFrame = (written - queued.toLong()).coerceAtLeast(seekBase)
+                            pos = (audibleFrame * 1000L) / sr
+                            val synced = telemetrySyncQueue.pollAt(audibleFrame)
+                            if (synced != null) {
+                                meters = synced.meters
+                                _spectrum.value = synced.spectrum
+                                _waveform.value = synced.waveform
+                            } else {
+                                meters = fftAnalyzer.snapshotMeters()
+                                _spectrum.value = fftAnalyzer.snapshotSpectrum()
+                                _waveform.value = fftAnalyzer.snapshotWaveform()
                             }
                         }
-                        usingLibVlcEngine -> {
-                            val pos = libVlcEngine.getCurrentPositionMs()
-                            val dur = libVlcEngine.getDurationMs()
-                            fftAnalyzer.decay()
+                        BackendKind.PLATFORM -> {
+                            pos = activePlatformEngine?.getCurrentPositionMs() ?: st.positionMs
+                            meters = fftAnalyzer.snapshotMeters()
                             _spectrum.value = fftAnalyzer.snapshotSpectrum()
                             _waveform.value = fftAnalyzer.snapshotWaveform()
-                            _state.update { cur ->
-                                val effectiveDur = if (dur > 0L) dur else cur.durationMs
-                                val clamped = if (effectiveDur > 0L) pos.coerceIn(0L, effectiveDur) else pos
-                                cur.copy(
-                                    positionMs = clamped,
-                                    durationMs = effectiveDur,
-                                    telemetry = cur.telemetry.copy(
-                                        peakLeftDb = -96f,
-                                        peakRightDb = -96f,
-                                        rmsLeftDb = -96f,
-                                        rmsRightDb = -96f
-                                    )
-                                )
-                            }
+                        }
+                        BackendKind.LIBVLC -> {
+                            pos = activeLibVlcEngine?.getCurrentPositionMs() ?: st.positionMs
+                            meters = fftAnalyzer.snapshotMeters()
+                            _spectrum.value = fftAnalyzer.snapshotSpectrum()
+                            _waveform.value = fftAnalyzer.snapshotWaveform()
                         }
                         else -> {
-                            val m = fftAnalyzer.snapshotMeters()
+                            pos = st.positionMs
+                            meters = fftAnalyzer.snapshotMeters()
                             _spectrum.value = fftAnalyzer.snapshotSpectrum()
                             _waveform.value = fftAnalyzer.snapshotWaveform()
-                            _state.update { cur ->
-                                cur.copy(
-                                    telemetry = cur.telemetry.copy(
-                                        peakLeftDb = m.peakLeftDb,
-                                        peakRightDb = m.peakRightDb,
-                                        rmsLeftDb = m.rmsLeftDb,
-                                        rmsRightDb = m.rmsRightDb,
-                                        clippedSamples = m.clippedSamples
-                                    )
-                                )
-                            }
                         }
                     }
-                    delay(24)
+                    val underruns = activePcmEngine?.getUnderrunCount() ?: 0
+                    _state.update { cur ->
+                        val dur = cur.durationMs
+                        cur.copy(
+                            positionMs = if (dur > 0L) pos.coerceIn(0L, dur) else pos,
+                            telemetry = cur.telemetry.copy(
+                                underrunCount = underruns,
+                                peakLeftDb = meters.peakLeftDb,
+                                peakRightDb = meters.peakRightDb,
+                                rmsLeftDb = meters.rmsLeftDb,
+                                rmsRightDb = meters.rmsRightDb,
+                                clippedSamples = meters.clippedSamples
+                            )
+                        )
+                    }
+                    delay(16)
                 } else if (decayFrames > 0) {
                     decayFrames--
                     fftAnalyzer.decay()
                     _spectrum.value = fftAnalyzer.snapshotSpectrum()
                     _waveform.value = fftAnalyzer.snapshotWaveform()
-                    _state.update { cur ->
-                        val tel = cur.telemetry
-                        val nextPl = if (tel.peakLeftDb <= -95f) -96f else (tel.peakLeftDb - 4.5f).coerceAtLeast(-96f)
-                        val nextPr = if (tel.peakRightDb <= -95f) -96f else (tel.peakRightDb - 4.5f).coerceAtLeast(-96f)
-                        val nextRl = if (tel.rmsLeftDb <= -95f) -96f else (tel.rmsLeftDb - 4.5f).coerceAtLeast(-96f)
-                        val nextRr = if (tel.rmsRightDb <= -95f) -96f else (tel.rmsRightDb - 4.5f).coerceAtLeast(-96f)
-                        if (nextPl == tel.peakLeftDb && nextPr == tel.peakRightDb &&
-                            nextRl == tel.rmsLeftDb && nextRr == tel.rmsRightDb
-                        ) {
-                            cur
-                        } else {
-                            cur.copy(
-                                telemetry = tel.copy(
-                                    peakLeftDb = nextPl,
-                                    peakRightDb = nextPr,
-                                    rmsLeftDb = nextRl,
-                                    rmsRightDb = nextRr
-                                )
-                            )
-                        }
-                    }
                     delay(28)
                 } else {
                     delay(150)
@@ -1401,66 +1382,20 @@ class PlaybackController(
         }
     }
 
-    private fun requestAudioFocus(): Boolean {
-        val am = audioManager ?: return true
-        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                .setOnAudioFocusChangeListener(focusListener)
-                .build()
-                .also { focusRequest = it }
-            am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        } else {
-            @Suppress("DEPRECATION")
-            am.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        }
-        hasAudioFocus = granted
-        return granted
-    }
-
-    private fun abandonAudioFocus() {
-        val am = audioManager ?: return
-        if (!hasAudioFocus) return
-        hasAudioFocus = false
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                focusRequest?.let { am.abandonAudioFocusRequest(it) }
-            } else {
-                @Suppress("DEPRECATION")
-                am.abandonAudioFocus(focusListener)
-            }
-        }
-    }
-
-    private fun notifyService() {
-        onPlaybackStateChanged?.invoke(_state.value)
-    }
-
     fun release() {
-        playbackGeneration.incrementAndGet()
-        outputRouter.setOnDevicesChangedListener(null)
-        meterTickerJob?.cancel()
+        tickerJob?.cancel()
         sleepTimerJob?.cancel()
+        outputRouter.setOnDevicesChangedListener(null)
+        stopActiveBackends()
         abandonAudioFocus()
-        activeStopSignal?.set(true)
-        pausedFlag.set(false)
-        runCatching { currentPcmEngine?.stop() }
-        val t = activeThread
-        if (t != null && t !== Thread.currentThread()) {
-            t.interrupt()
-            runCatching { t.join(500) }
-        }
-        if (t == null || !t.isAlive) {
-            runCatching { currentPcmEngine?.release() }
-            currentPcmEngine = null
-        }
-        runCatching { platformEngine.release() }
-        runCatching { libVlcEngine.release() }
         scope.cancel()
+    }
+
+    private enum class BackendKind { NONE, PCM, PLATFORM, LIBVLC }
+
+    private companion object {
+        const val TAG = "PlaybackController"
+        const val DUCK_VOLUME_MULTIPLIER = 0.25f
+        const val MAX_PCM_WRITE_ERRORS = 8
     }
 }

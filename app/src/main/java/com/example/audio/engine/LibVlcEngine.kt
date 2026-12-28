@@ -101,9 +101,9 @@ class LibVlcEngine(private val context: Context) {
         mp.setEventListener { event ->
             val eventGen = sessionGeneration
             if (!prepared && event.type != MediaPlayer.Event.EncounteredError) return@setEventListener
+            if (eventGen != sessionGeneration) return@setEventListener
             when (event.type) {
                 MediaPlayer.Event.Playing -> {
-                    if (eventGen != sessionGeneration) return@setEventListener
                     val deferredSeek = pendingStartSeekMs
                     if (deferredSeek > 0L) {
                         pendingStartSeekMs = 0L
@@ -132,7 +132,7 @@ class LibVlcEngine(private val context: Context) {
                             runtimeStatus = EngineRuntimeStatus.AVAILABLE,
                             isPlaying = false,
                             isPaused = true,
-                            positionMs = mp.time.coerceAtLeast(0L)
+                            positionMs = runCatching { mp.time.coerceAtLeast(0L) }.getOrDefault(it.positionMs)
                         )
                     }
                     onStatusChangedListener?.invoke(
@@ -190,7 +190,8 @@ class LibVlcEngine(private val context: Context) {
         uriString: String,
         volume: Float = 1.0f,
         speed: Float = 1.0f,
-        startPositionMs: Long = 0L
+        startPositionMs: Long = 0L,
+        autoPlay: Boolean = true
     ): Unit = synchronized(lock) {
         sessionGeneration++
         closeActivePfd()
@@ -211,22 +212,24 @@ class LibVlcEngine(private val context: Context) {
             mp.volume = (activeVolume * 100f).toInt().coerceIn(0, 100)
             mp.rate = activeSpeed
             prepared = true
-            mp.play()
+            if (autoPlay) {
+                mp.play()
+            }
 
             _engineState.update {
                 it.copy(
-                    runtimeStatus = EngineRuntimeStatus.ACTIVE,
+                    runtimeStatus = if (autoPlay) EngineRuntimeStatus.ACTIVE else EngineRuntimeStatus.AVAILABLE,
                     isPrepared = true,
-                    isPlaying = true,
-                    isPaused = false,
+                    isPlaying = autoPlay,
+                    isPaused = !autoPlay,
                     positionMs = startPositionMs.coerceAtLeast(0L),
                     currentUri = uriString,
                     lastError = null
                 )
             }
             onStatusChangedListener?.invoke(
-                EngineRuntimeStatus.ACTIVE,
-                "Playing via libVLC ${cachedVersion.orEmpty()}".trim(),
+                if (autoPlay) EngineRuntimeStatus.ACTIVE else EngineRuntimeStatus.AVAILABLE,
+                if (autoPlay) "Playing via libVLC ${cachedVersion.orEmpty()}".trim() else "libVLC prepared (paused)",
                 null
             )
         } catch (t: Throwable) {
@@ -263,7 +266,7 @@ class LibVlcEngine(private val context: Context) {
         }
     }
 
-    fun play() {
+    fun play(): Unit = synchronized(lock) {
         val mp = mediaPlayer ?: return
         if (!prepared) {
             val uri = activeUri ?: return
@@ -283,7 +286,7 @@ class LibVlcEngine(private val context: Context) {
         }.onFailure { markError(it.message ?: "libVLC play error") }
     }
 
-    fun pause() {
+    fun pause(): Unit = synchronized(lock) {
         val mp = mediaPlayer ?: return
         if (!prepared) return
         runCatching {

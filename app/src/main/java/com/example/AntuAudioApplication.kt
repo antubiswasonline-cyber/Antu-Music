@@ -1,12 +1,9 @@
 package com.example
 
 import android.app.Application
-import android.content.Intent
-import androidx.core.content.ContextCompat
 import com.example.audio.output.OutputRouter
 import com.example.audio.output.UsbDacManager
 import com.example.audio.playback.PlaybackController
-import com.example.audio.service.AntuPlaybackService
 import com.example.core.database.AntuAudioDatabase
 import com.example.core.preferences.AudioPreferences
 import com.example.core.repository.LibraryRepository
@@ -40,19 +37,19 @@ class AntuAudioApplication : Application() {
         preferences = AudioPreferences(this)
         outputRouter = OutputRouter(this)
         usbDacManager = UsbDacManager(this)
-        playbackController = PlaybackController(this, repository, outputRouter)
-
-        playbackController.setServiceCallback { st ->
-            if (st.isPlaying || st.isPreparing) {
-                AntuPlaybackService.ensureStartedOrRefreshed(this, startForeground = true)
-            } else if (st.currentTrack != null && AntuPlaybackService.isRunning) {
-                AntuPlaybackService.ensureStartedOrRefreshed(this, startForeground = false)
-            }
-        }
+        playbackController = PlaybackController(
+            context = this,
+            repository = repository,
+            outputRouter = outputRouter
+        )
 
         appScope.launch {
             repository.ensureSeeded()
-            repository.logDiagnostic("SYSTEM", "INFO", "Antu Music initialized (Android API ${android.os.Build.VERSION.SDK_INT})")
+            repository.logDiagnostic(
+                "SYSTEM",
+                "INFO",
+                "Antu Music initialized (Android API ${android.os.Build.VERSION.SDK_INT})"
+            )
         }
         appScope.launch {
             preferences.settingsFlow.collectLatest { settings ->

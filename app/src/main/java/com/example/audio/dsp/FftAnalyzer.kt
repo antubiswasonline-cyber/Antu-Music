@@ -36,10 +36,16 @@ class FftAnalyzer(
     @Volatile private var latestRmsRightDb = -96f
     @Volatile private var latestClippedSamples = 0L
 
-    fun pushStereo(stereoBuffer: FloatArray, frameCount: Int, meters: SignalMeterReading? = null) {
+    fun pushStereo(
+        stereoBuffer: FloatArray,
+        frameCount: Int,
+        meters: SignalMeterReading? = null,
+        sampleRateHz: Int = 48000
+    ) {
         if (frameCount <= 0) return
         val safeFrames = frameCount.coerceAtMost(stereoBuffer.size / 2)
         if (safeFrames <= 0) return
+        val sr = sampleRateHz.coerceIn(8000, 384000).toDouble()
 
         synchronized(lock) {
             for (i in 0 until safeFrames) {
@@ -93,15 +99,36 @@ class FftAnalyzer(
             computeFft(real, imag)
 
             val half = fftSize / 2
+            val magScale = fftSize * 0.25f
+            val nyquist = sr * 0.5
+            val binHz = sr / fftSize
+            val minFreq = 30.0.coerceAtMost(nyquist * 0.25)
+            val maxFreq = 20000.0.coerceAtMost(nyquist).coerceAtLeast(minFreq * 2.0)
+            val freqRatio = maxFreq / minFreq
+
             for (b in 0 until bandCount) {
-                val loNorm = (b.toDouble() / bandCount).pow(2.2)
-                val hiNorm = ((b + 1).toDouble() / bandCount).pow(2.2)
-                val loBin = (1 + loNorm * (half - 2)).toInt().coerceIn(1, half - 1)
-                val hiBin = (1 + hiNorm * (half - 2)).toInt().coerceIn(loBin + 1, half)
+                val fLo = minFreq * freqRatio.pow(b.toDouble() / bandCount)
+                val fHi = minFreq * freqRatio.pow((b + 1).toDouble() / bandCount)
+                val loBinF = (fLo / binHz).coerceIn(1.0, (half - 1).toDouble())
+                val hiBinF = (fHi / binHz).coerceIn(loBinF, (half - 1).toDouble())
+
                 var maxMag = 0f
-                for (k in loBin until hiBin) {
-                    val m = sqrt(real[k] * real[k] + imag[k] * imag[k]) / (fftSize * 0.25f)
-                    if (m > maxMag) maxMag = m
+                if (hiBinF - loBinF < 1.0) {
+                    // Interpolate smoothly between adjacent FFT bins so low-end bands remain distinct
+                    val midBinF = 0.5 * (loBinF + hiBinF)
+                    val k0 = midBinF.toInt().coerceIn(1, half - 2)
+                    val k1 = k0 + 1
+                    val frac = (midBinF - k0).toFloat()
+                    val m0 = sqrt(real[k0] * real[k0] + imag[k0] * imag[k0]) / magScale
+                    val m1 = sqrt(real[k1] * real[k1] + imag[k1] * imag[k1]) / magScale
+                    maxMag = m0 + (m1 - m0) * frac
+                } else {
+                    val loBin = loBinF.toInt().coerceIn(1, half - 1)
+                    val hiBin = kotlin.math.ceil(hiBinF).toInt().coerceIn(loBin + 1, half)
+                    for (k in loBin until hiBin) {
+                        val m = sqrt(real[k] * real[k] + imag[k] * imag[k]) / magScale
+                        if (m > maxMag) maxMag = m
+                    }
                 }
                 val db = if (maxMag <= 1e-5f) -72f else (20f * log10(maxMag)).coerceIn(-72f, 0f)
                 val norm = ((db + 72f) / 72f).coerceIn(0f, 1f)

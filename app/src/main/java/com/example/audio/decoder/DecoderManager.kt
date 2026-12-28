@@ -82,7 +82,13 @@ class DecoderManager {
                 val info = res.getOrThrow()
                 val usedFallback = preferred != AudioDecoderId.AUTO && cid != preferred
                 val note = if (usedFallback) {
-                    "Preferred ${preferred.shortName} unavailable/failed; fell back to ${cid.shortName}"
+                    if (triedPreferred) {
+                        "Preferred ${preferred.shortName} failed; fell back to ${cid.shortName}"
+                    } else if (!isDecoderRuntimeAvailable(preferred)) {
+                        "Preferred ${preferred.shortName} unavailable; using ${cid.shortName}"
+                    } else {
+                        "${preferred.shortName} doesn't support ${track.formatShort}; using ${cid.shortName}"
+                    }
                 } else null
                 return DecoderOpenResult(dec, info, usedFallback, note)
             } else {

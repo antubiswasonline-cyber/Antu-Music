@@ -2,9 +2,13 @@ package com.example.ui.components.gl
 
 import android.app.ActivityManager
 import android.content.Context
+import android.graphics.Outline
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.View
+import android.view.ViewOutlineProvider
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,7 +28,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -51,9 +54,10 @@ import com.example.ui.theme.SignalEmerald
 import java.util.Locale
 
 /**
- * Lifecycle-aware Jetpack Compose wrapper around the original hardware-accelerated OpenGL ES 2.0
- * GLSurfaceView displaying real-time FFT Bars, Waterfall spectrogram, or LED Peak Meter.
- * Gracefully falls back to [LiveSpectrumCanvas] on environments without GLES 2.0 support.
+ * Lifecycle-aware Jetpack Compose wrapper around the hardware-accelerated OpenGL ES 3.0
+ * GLSurfaceView (with automatic ES 2.0 fallback) displaying real-time FFT Bars, Waterfall
+ * spectrogram, or LED Peak Meter. Gracefully falls back to [LiveSpectrumCanvas] on legacy
+ * environments without GLES 2.0 support.
  */
 @Composable
 fun OpenGlSpectrumView(
@@ -71,10 +75,12 @@ fun OpenGlSpectrumView(
     val lifecycleOwner = LocalLifecycleOwner.current
     val cs = MaterialTheme.colorScheme
 
-    val supportsGlEs2 = remember(context) {
+    val glEsVersion = remember(context) {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        (am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0) >= 0x20000
+        am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0
     }
+    val supportsGlEs3 = glEsVersion >= 0x30000
+    val supportsGlEs2 = glEsVersion >= 0x20000
 
     if (!supportsGlEs2) {
         LiveSpectrumCanvas(magnitudes = spectrum, modifier = modifier)
@@ -95,41 +101,60 @@ fun OpenGlSpectrumView(
     }
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    val renderer = remember {
+    val renderer = remember(supportsGlEs3) {
         OpenGlSpectrumRenderer(
             bandCount = 40,
             historyRows = 96,
+            preferGlEs3 = supportsGlEs3,
             onFpsMeasured = onFpsUpdated?.let { cb ->
                 { fps -> mainHandler.post { cb(fps) } }
             }
         )
     }
 
-    // Push latest FFT & stereo telemetry directly into the renderer without coroutine lag
+    // Push latest FFT, stereo telemetry, view mode & theme synchronously without coroutine lag
     SideEffect {
+        renderer.setViewMode(mode)
+        renderer.setTheme(glTheme)
         renderer.updateAudioFrame(spectrum, peakLeftDb, peakRightDb, rmsLeftDb, rmsRightDb)
     }
-    LaunchedEffect(mode) {
-        renderer.setViewMode(mode)
-    }
-    LaunchedEffect(glTheme) {
-        renderer.setTheme(glTheme)
-    }
 
-    val viewHolder = remember { object { var view: GLSurfaceView? = null } }
+    val viewHolder = remember {
+        object {
+            var view: GLSurfaceView? = null
+            var isPaused: Boolean = true
+            fun resumeIfNeeded() {
+                val v = view ?: return
+                if (isPaused) {
+                    isPaused = false
+                    runCatching { v.onResume() }
+                }
+            }
+            fun pauseIfNeeded() {
+                val v = view ?: return
+                if (!isPaused) {
+                    isPaused = true
+                    runCatching { v.onPause() }
+                }
+            }
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> runCatching { viewHolder.view?.onResume() }
-                Lifecycle.Event.ON_PAUSE -> runCatching { viewHolder.view?.onPause() }
+                Lifecycle.Event.ON_RESUME -> viewHolder.resumeIfNeeded()
+                Lifecycle.Event.ON_PAUSE -> viewHolder.pauseIfNeeded()
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            viewHolder.resumeIfNeeded()
+        }
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            runCatching { viewHolder.view?.onPause() }
+            viewHolder.pauseIfNeeded()
             viewHolder.view = null
         }
     }
@@ -138,16 +163,33 @@ fun OpenGlSpectrumView(
         modifier = modifier.clip(RoundedCornerShape(16.dp)),
         factory = { ctx ->
             GLSurfaceView(ctx).apply {
-                setEGLContextClientVersion(2)
+                setEGLContextClientVersion(if (supportsGlEs3) 3 else 2)
                 preserveEGLContextOnPause = true
-                setEGLConfigChooser(8, 8, 8, 8, 0, 0)
+                // Opaque RGB888 framebuffer prevents SurfaceFlinger alpha-hole artifacts on hardware GPUs
+                runCatching { setEGLConfigChooser(8, 8, 8, 0, 0, 0) }
                 setRenderer(renderer)
                 renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val cornerPx = 16f * ctx.resources.displayMetrics.density
+                    outlineProvider = object : ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: Outline) {
+                            outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
+                        }
+                    }
+                    clipToOutline = true
+                }
                 viewHolder.view = this
+                viewHolder.isPaused = false
+                if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    viewHolder.pauseIfNeeded()
+                }
             }
         },
         update = { view ->
             viewHolder.view = view
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                viewHolder.resumeIfNeeded()
+            }
         }
     )
 }
@@ -167,6 +209,7 @@ fun OpenGlSpectrumAnalyzerPanel(
     rmsRightDb: Float,
     sampleRateHz: Int,
     compact: Boolean = false,
+    nonPcmEngineLabel: String? = null,
     modifier: Modifier = Modifier
 ) {
     val surfaceBg = MaterialTheme.colorScheme.surfaceContainerLow
@@ -245,20 +288,41 @@ fun OpenGlSpectrumAnalyzerPanel(
 
             Spacer(Modifier.height(if (compact) 6.dp else 8.dp))
 
-            OpenGlSpectrumView(
-                spectrum = spectrum,
-                mode = mode,
-                peakLeftDb = peakLeftDb,
-                peakRightDb = peakRightDb,
-                rmsLeftDb = rmsLeftDb,
-                rmsRightDb = rmsRightDb,
-                backgroundColor = surfaceBg,
-                onFpsUpdated = { fps -> liveFps = fps },
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .testTag("gl_spectrum_surface")
-            )
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                OpenGlSpectrumView(
+                    spectrum = spectrum,
+                    mode = mode,
+                    peakLeftDb = peakLeftDb,
+                    peakRightDb = peakRightDb,
+                    rmsLeftDb = rmsLeftDb,
+                    rmsRightDb = rmsRightDb,
+                    backgroundColor = surfaceBg,
+                    onFpsUpdated = { fps -> liveFps = fps },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("gl_spectrum_surface")
+                )
+                if (nonPcmEngineLabel != null) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.92f),
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    ) {
+                        Text(
+                            text = "No PCM tap on $nonPcmEngineLabel · switch engine for live FFT",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
 
             Spacer(Modifier.height(4.dp))
             Row(

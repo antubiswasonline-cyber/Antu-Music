@@ -25,10 +25,17 @@ private fun resolveNativePath(
         uri.scheme == "content" -> {
             val suffix = if (extension.isNotBlank()) ".$extension" else ".audio"
             val tmp = File.createTempFile(prefix, suffix, context.cacheDir)
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(tmp).use { output -> input.copyTo(output) }
-            } ?: throw IllegalStateException("Cannot read content URI: $uriString")
-            tmp.absolutePath to tmp
+            try {
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot read content URI: $uriString")
+                input.use { src ->
+                    FileOutputStream(tmp).use { output -> src.copyTo(output) }
+                }
+                tmp.absolutePath to tmp
+            } catch (t: Throwable) {
+                runCatching { tmp.delete() }
+                throw t
+            }
         }
         else -> uriString to null
     }
@@ -49,21 +56,26 @@ class LibFlacNativeDecoder : AudioDecoder {
 
     override fun open(context: Context, track: AudioTrackItem): DecodedFormatInfo {
         close()
-        val (path, tmp) = resolveNativePath(context, track.uriString, "antu_flac_", "flac")
-        tempFile = tmp
-        val b = FlacNativeBridge()
-        val hdr = b.open(path)
-        bridge = b
-        return DecodedFormatInfo(
-            decoderId = id,
-            implementationName = "libFLAC ${FlacNativeBridge.version()} (NDK)",
-            container = "FLAC",
-            codec = "FLAC",
-            sampleRateHz = hdr.sampleRateHz,
-            bitDepth = hdr.bitDepth,
-            channels = hdr.channels,
-            durationMs = if (hdr.durationMs > 0L) hdr.durationMs else track.durationMs
-        )
+        try {
+            val (path, tmp) = resolveNativePath(context, track.uriString, "antu_flac_", "flac")
+            tempFile = tmp
+            val b = FlacNativeBridge()
+            bridge = b
+            val hdr = b.open(path)
+            return DecodedFormatInfo(
+                decoderId = id,
+                implementationName = "libFLAC ${FlacNativeBridge.version()} (NDK)",
+                container = "FLAC",
+                codec = "FLAC",
+                sampleRateHz = hdr.sampleRateHz,
+                bitDepth = hdr.bitDepth,
+                channels = hdr.channels,
+                durationMs = if (hdr.durationMs > 0L) hdr.durationMs else track.durationMs
+            )
+        } catch (t: Throwable) {
+            close()
+            throw t
+        }
     }
 
     override fun readFrames(outStereo: FloatArray, maxFrames: Int): Int =
@@ -93,22 +105,27 @@ class LibSndfileNativeDecoder : AudioDecoder {
 
     override fun open(context: Context, track: AudioTrackItem): DecodedFormatInfo {
         close()
-        val ext = trackExt(track)
-        val (path, tmp) = resolveNativePath(context, track.uriString, "antu_snd_", ext)
-        tempFile = tmp
-        val b = SndfileNativeBridge()
-        val hdr = b.open(path)
-        bridge = b
-        return DecodedFormatInfo(
-            decoderId = id,
-            implementationName = "${SndfileNativeBridge.version()} (NDK)",
-            container = hdr.codecLabel,
-            codec = hdr.codecLabel,
-            sampleRateHz = hdr.sampleRateHz,
-            bitDepth = hdr.bitDepth,
-            channels = hdr.channels,
-            durationMs = if (hdr.durationMs > 0L) hdr.durationMs else track.durationMs
-        )
+        try {
+            val ext = trackExt(track)
+            val (path, tmp) = resolveNativePath(context, track.uriString, "antu_snd_", ext)
+            tempFile = tmp
+            val b = SndfileNativeBridge()
+            bridge = b
+            val hdr = b.open(path)
+            return DecodedFormatInfo(
+                decoderId = id,
+                implementationName = "${SndfileNativeBridge.version()} (NDK)",
+                container = hdr.codecLabel,
+                codec = hdr.codecLabel,
+                sampleRateHz = hdr.sampleRateHz,
+                bitDepth = hdr.bitDepth,
+                channels = hdr.channels,
+                durationMs = if (hdr.durationMs > 0L) hdr.durationMs else track.durationMs
+            )
+        } catch (t: Throwable) {
+            close()
+            throw t
+        }
     }
 
     override fun readFrames(outStereo: FloatArray, maxFrames: Int): Int =
@@ -138,21 +155,26 @@ class WavPackNativeDecoder : AudioDecoder {
 
     override fun open(context: Context, track: AudioTrackItem): DecodedFormatInfo {
         close()
-        val (path, tmp) = resolveNativePath(context, track.uriString, "antu_wv_", "wv")
-        tempFile = tmp
-        val b = WavpackNativeBridge()
-        val hdr = b.open(path)
-        bridge = b
-        return DecodedFormatInfo(
-            decoderId = id,
-            implementationName = "WavPack ${WavpackNativeBridge.version()} (NDK)",
-            container = "WV",
-            codec = "WAVPACK",
-            sampleRateHz = hdr.sampleRateHz,
-            bitDepth = hdr.bitDepth,
-            channels = hdr.channels,
-            durationMs = if (hdr.durationMs > 0L) hdr.durationMs else track.durationMs
-        )
+        try {
+            val (path, tmp) = resolveNativePath(context, track.uriString, "antu_wv_", "wv")
+            tempFile = tmp
+            val b = WavpackNativeBridge()
+            bridge = b
+            val hdr = b.open(path)
+            return DecodedFormatInfo(
+                decoderId = id,
+                implementationName = "WavPack ${WavpackNativeBridge.version()} (NDK)",
+                container = "WV",
+                codec = "WAVPACK",
+                sampleRateHz = hdr.sampleRateHz,
+                bitDepth = hdr.bitDepth,
+                channels = hdr.channels,
+                durationMs = if (hdr.durationMs > 0L) hdr.durationMs else track.durationMs
+            )
+        } catch (t: Throwable) {
+            close()
+            throw t
+        }
     }
 
     override fun readFrames(outStereo: FloatArray, maxFrames: Int): Int =
@@ -182,21 +204,26 @@ class MonkeyAudioNativeDecoder : AudioDecoder {
 
     override fun open(context: Context, track: AudioTrackItem): DecodedFormatInfo {
         close()
-        val (path, tmp) = resolveNativePath(context, track.uriString, "antu_ape_", "ape")
-        tempFile = tmp
-        val b = ApeNativeBridge()
-        val hdr = b.open(path)
-        bridge = b
-        return DecodedFormatInfo(
-            decoderId = id,
-            implementationName = "Monkey's Audio ${ApeNativeBridge.version()} (NDK)",
-            container = "APE",
-            codec = "APE",
-            sampleRateHz = hdr.sampleRateHz,
-            bitDepth = hdr.bitDepth,
-            channels = hdr.channels,
-            durationMs = if (hdr.durationMs > 0L) hdr.durationMs else track.durationMs
-        )
+        try {
+            val (path, tmp) = resolveNativePath(context, track.uriString, "antu_ape_", "ape")
+            tempFile = tmp
+            val b = ApeNativeBridge()
+            bridge = b
+            val hdr = b.open(path)
+            return DecodedFormatInfo(
+                decoderId = id,
+                implementationName = "Monkey's Audio ${ApeNativeBridge.version()} (NDK)",
+                container = "APE",
+                codec = "APE",
+                sampleRateHz = hdr.sampleRateHz,
+                bitDepth = hdr.bitDepth,
+                channels = hdr.channels,
+                durationMs = if (hdr.durationMs > 0L) hdr.durationMs else track.durationMs
+            )
+        } catch (t: Throwable) {
+            close()
+            throw t
+        }
     }
 
     override fun readFrames(outStereo: FloatArray, maxFrames: Int): Int =
@@ -226,22 +253,27 @@ class LibOpenMptNativeDecoder : AudioDecoder {
 
     override fun open(context: Context, track: AudioTrackItem): DecodedFormatInfo {
         close()
-        val ext = trackExt(track)
-        val (path, tmp) = resolveNativePath(context, track.uriString, "antu_mpt_", ext)
-        tempFile = tmp
-        val b = OpenMptNativeBridge()
-        val hdr = b.open(path)
-        bridge = b
-        return DecodedFormatInfo(
-            decoderId = id,
-            implementationName = "libopenmpt ${OpenMptNativeBridge.version()} (NDK)",
-            container = hdr.codecLabel,
-            codec = hdr.codecLabel,
-            sampleRateHz = hdr.sampleRateHz,
-            bitDepth = hdr.bitDepth,
-            channels = hdr.channels,
-            durationMs = if (hdr.durationMs > 0L) hdr.durationMs else track.durationMs
-        )
+        try {
+            val ext = trackExt(track)
+            val (path, tmp) = resolveNativePath(context, track.uriString, "antu_mpt_", ext)
+            tempFile = tmp
+            val b = OpenMptNativeBridge()
+            bridge = b
+            val hdr = b.open(path)
+            return DecodedFormatInfo(
+                decoderId = id,
+                implementationName = "libopenmpt ${OpenMptNativeBridge.version()} (NDK)",
+                container = hdr.codecLabel,
+                codec = hdr.codecLabel,
+                sampleRateHz = hdr.sampleRateHz,
+                bitDepth = hdr.bitDepth,
+                channels = hdr.channels,
+                durationMs = if (hdr.durationMs > 0L) hdr.durationMs else track.durationMs
+            )
+        } catch (t: Throwable) {
+            close()
+            throw t
+        }
     }
 
     override fun readFrames(outStereo: FloatArray, maxFrames: Int): Int =

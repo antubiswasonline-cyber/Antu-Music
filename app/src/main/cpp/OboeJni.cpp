@@ -112,6 +112,12 @@ Java_com_example_audio_engine_OboeNativeEngine_nativeGetPlaybackHeadFrames(JNIEn
     return engine ? engine->getPlaybackHeadFrames() : 0L;
 }
 
+JNIEXPORT jint JNICALL
+Java_com_example_audio_engine_OboeNativeEngine_nativeGetQueuedFrames(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    auto* engine = fromHandle(handle);
+    return engine ? engine->getQueuedFrames() : 0;
+}
+
 JNIEXPORT void JNICALL
 Java_com_example_audio_engine_OboeNativeEngine_nativeDestroy(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
     if (auto* engine = fromHandle(handle)) {

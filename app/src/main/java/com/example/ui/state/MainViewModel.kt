@@ -123,6 +123,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
 
+    private val _scannedCount = MutableStateFlow(0)
+    val scannedCount: StateFlow<Int> = _scannedCount.asStateFlow()
+
+    private val _scanTotalCount = MutableStateFlow(0)
+    val scanTotalCount: StateFlow<Int> = _scanTotalCount.asStateFlow()
+
     private val _bannerMessage = MutableStateFlow<String?>(null)
     val bannerMessage: StateFlow<String?> = _bannerMessage.asStateFlow()
 
@@ -216,21 +222,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // Library scanning & SAF import
     fun scanDeviceMediaStore() {
+        if (_isScanning.value) return
         viewModelScope.launch {
             _isScanning.value = true
-            val found = LibraryScanner.scanMediaStore(app)
-            var added = 0
-            for (t in found) {
-                repo.upsertTrack(t)
-                added++
+            _scannedCount.value = 0
+            _scanTotalCount.value = 0
+            val added = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                val found = LibraryScanner.scanMediaStore(app) { scanned, total ->
+                    _scannedCount.value = scanned
+                    _scanTotalCount.value = total
+                }
+                var count = 0
+                for (t in found) {
+                    repo.upsertTrack(t)
+                    count++
+                }
+                _scannedCount.value = count
+                if (_scanTotalCount.value < count) _scanTotalCount.value = count
+                repo.logDiagnostic("SCANNER", "INFO", "MediaStore scan finished: $count audio file(s) indexed")
+                count
             }
-            repo.logDiagnostic("SCANNER", "INFO", "MediaStore scan finished: $added audio file(s) indexed")
             _bannerMessage.value = if (added > 0) {
                 "Indexed $added audio file(s) from device storage"
             } else {
                 "No music files found in MediaStore. Import a folder or play a reference signal in Audio Lab."
             }
             _isScanning.value = false
+            _scannedCount.value = 0
+            _scanTotalCount.value = 0
         }
     }
 
@@ -319,6 +338,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDynamicColor(enabled: Boolean) = viewModelScope.launch { prefs.updateDynamicColor(enabled) }
     fun setAccentPalette(palette: com.example.core.preferences.AccentPalette) = viewModelScope.launch { prefs.updateAccentPalette(palette) }
     fun setBitPerfectMode(enabled: Boolean) = viewModelScope.launch {
+        playback.applySettings(settings.value.copy(bitPerfectMode = enabled))
         prefs.updateBitPerfect(enabled)
         if (enabled) {
             playback.setVolume(1.0f)
@@ -328,18 +348,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     fun setPreferredEngine(id: AudioEngineId) = viewModelScope.launch {
+        playback.applySettings(settings.value.copy(preferredEngine = id))
         prefs.updatePreferredEngine(id)
+        _bannerMessage.value = "Switched engine to ${id.shortName}"
         repo.logDiagnostic("ENGINE", "INFO", "Preferred engine set to ${id.displayName}")
     }
     fun setPreferredDecoder(id: AudioDecoderId) = viewModelScope.launch {
+        playback.applySettings(settings.value.copy(preferredDecoder = id))
         prefs.updatePreferredDecoder(id)
+        _bannerMessage.value = "Switched decoder to ${id.shortName}"
         repo.logDiagnostic("DECODER", "INFO", "Preferred decoder set to ${id.displayName}")
     }
-    fun setAutoFallback(enabled: Boolean) = viewModelScope.launch { prefs.updateAutoFallback(enabled) }
-    fun setDsdMode(mode: DsdPlaybackMode) = viewModelScope.launch { prefs.updateDsdMode(mode) }
-    fun setBitDepthEncoding(enc: BitDepthEncoding) = viewModelScope.launch { prefs.updateBitDepth(enc) }
-    fun setResamplerMethod(method: ResamplerMethod) = viewModelScope.launch { prefs.updateResampler(method) }
-    fun setTargetSampleRate(hz: Int) = viewModelScope.launch { prefs.updateTargetSampleRate(hz) }
+    fun setAutoFallback(enabled: Boolean) = viewModelScope.launch {
+        playback.applySettings(settings.value.copy(autoDecoderFallback = enabled))
+        prefs.updateAutoFallback(enabled)
+    }
+    fun setDsdMode(mode: DsdPlaybackMode) = viewModelScope.launch {
+        playback.applySettings(settings.value.copy(dsdPlaybackMode = mode))
+        prefs.updateDsdMode(mode)
+    }
+    fun setBitDepthEncoding(enc: BitDepthEncoding) = viewModelScope.launch {
+        playback.applySettings(settings.value.copy(bitDepthEncoding = enc))
+        prefs.updateBitDepth(enc)
+    }
+    fun setResamplerMethod(method: ResamplerMethod) = viewModelScope.launch {
+        playback.applySettings(settings.value.copy(resamplerMethod = method))
+        prefs.updateResampler(method)
+    }
+    fun setTargetSampleRate(hz: Int) = viewModelScope.launch {
+        playback.applySettings(settings.value.copy(targetSampleRateHz = hz))
+        prefs.updateTargetSampleRate(hz)
+    }
     fun setGapless(enabled: Boolean) = viewModelScope.launch { prefs.updateGapless(enabled) }
     fun setCrossfade(sec: Int) = viewModelScope.launch { prefs.updateCrossfade(sec) }
     fun setDeveloperMode(enabled: Boolean) = viewModelScope.launch { prefs.updateDeveloperMode(enabled) }

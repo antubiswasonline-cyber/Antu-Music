@@ -9,6 +9,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -17,369 +18,461 @@ import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState as PlatformPlaybackState
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.AntuAudioApplication
 import com.example.MainActivity
 import com.example.R
+import com.example.core.model.AudioTrackItem
 import com.example.core.model.PlaybackState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
-import kotlin.math.abs
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Modern, resilient foreground mediaPlayback service using Android's native
- * [Notification.MediaStyle] paired with [MediaSession].
- *
- * Key stability guarantees:
- * - Reactively observes [PlaybackController.state] so metadata, artwork, play/pause,
- *   engine badge, and seek position stay reliably synchronized.
- * - Uses a fresh silent low-importance channel and omits setColorized(true) so OEM
- *   SystemUIs (OneUI, MIUI/HyperOS, ColorOS, Vivo, Realme) never suppress the card.
- * - Safely handles rapid stop-to-play transitions via [isStopping] guarding.
- * - Loads artwork off the main thread without calling Bitmap.recycle() while SystemUI
- *   may still be drawing it.
+ * Standard Android foreground playback service for Antu Music (platform SDK only, no Media3):
+ * - Holds a platform [MediaSession] so Android, lockscreens, and Bluetooth headsets treat Antu Music
+ *   as an active music player and keep playback controls wired.
+ * - Holds a [PowerManager.PARTIAL_WAKE_LOCK] strictly while audio is actively playing so playback
+ *   continues smoothly with the screen off or while switching apps.
+ * - Listens for [AudioManager.ACTION_AUDIO_BECOMING_NOISY] to pause automatically when headphones
+ *   or Bluetooth audio disconnect.
+ * - Safely updates the notification via [NotificationManager.notify] when already running to avoid
+ *   Android 12+ `ForegroundServiceStartNotAllowedException` during background audio-focus transitions.
  */
 class AntuPlaybackService : Service() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var stateCollectorJob: Job? = null
-    private var artworkLoadJob: Job? = null
-
     private var mediaSession: MediaSession? = null
-    private var notificationManager: NotificationManager? = null
+    private var wakeLock: PowerManager.WakeLock? = null
     private var noisyReceiverRegistered = false
     private var isInForeground = false
-    private var isStopping = false
-
     private var cachedArtworkPath: String? = null
     private var cachedArtworkBitmap: Bitmap? = null
-    private var lastSyncedKey: SyncKey? = null
-    private var lastSyncedPosMs: Long = -1L
-
-    private data class SyncKey(
-        val trackId: Long?,
-        val title: String,
-        val artist: String,
-        val album: String,
-        val artworkPath: String?,
-        val isPlaying: Boolean,
-        val isPreparing: Boolean,
-        val durationMs: Long,
-        val speed: Float,
-        val badge: String,
-        val pipeline: String
-    )
+    private var lastDiagStatus: String? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                val app = application as AntuAudioApplication
-                if (app.playbackController.state.value.isPlaying) {
-                    app.playbackController.pause()
-                }
+                (application as? AntuAudioApplication)?.playbackController?.pauseFromNoisyAudio()
             }
         }
     }
 
-    @Suppress("DEPRECATION")
     override fun onCreate() {
         super.onCreate()
-        isRunning = true
-        isStopping = false
-        notificationManager = getSystemService(NotificationManager::class.java)
-        createChannel()
-
-        val app = application as AntuAudioApplication
-        val controller = app.playbackController
-
-        runCatching {
-            val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(becomingNoisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                registerReceiver(becomingNoisyReceiver, filter)
-            }
-            noisyReceiverRegistered = true
-        }
-
-        mediaSession = runCatching {
-            MediaSession(this, "AntuMusicSession").apply {
-                setFlags(
-                    MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
-                        MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
-                )
-                setCallback(object : MediaSession.Callback() {
-                    override fun onPlay() = controller.resume()
-                    override fun onPause() = controller.pause()
-                    override fun onSkipToNext() = controller.skipNext()
-                    override fun onSkipToPrevious() = controller.skipPrevious()
-                    override fun onSeekTo(pos: Long) = controller.seekTo(pos)
-                    override fun onStop() = stopPlaybackAndService(stopController = true)
-                })
-                isActive = true
-            }
-        }.getOrNull()
-
-        // Ensure foreground promotion happens promptly on initial creation
-        syncNotification(controller.state.value, forceForeground = true, forceRefresh = true)
-
-        // Continuously observe live playback state so notification never freezes or desyncs
-        stateCollectorJob = serviceScope.launch {
-            controller.state.collectLatest { st ->
-                if (!isStopping) {
-                    syncNotification(st, forceForeground = false, forceRefresh = false)
-                }
-            }
-        }
+        isServiceRunning.set(true)
+        ensureChannel()
+        initMediaSession()
+        initWakeLock()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val controller = (application as AntuAudioApplication).playbackController
+        ensureChannel()
+        val app = application as? AntuAudioApplication ?: return START_NOT_STICKY
         when (intent?.action) {
-            ACTION_PLAY_PAUSE -> controller.togglePlayPause()
-            ACTION_NEXT -> controller.skipNext()
-            ACTION_PREV -> controller.skipPrevious()
+            ACTION_TOGGLE -> app.playbackController.togglePlayPause()
+            ACTION_NEXT -> app.playbackController.skipNext()
+            ACTION_PREV -> app.playbackController.skipPrevious()
             ACTION_STOP -> {
-                stopPlaybackAndService(stopController = true)
+                app.playbackController.stop()
+                releasePlaybackResources()
+                stopForegroundCompat()
+                stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_REFRESH -> {
-                createChannel()
-            }
         }
 
-        if (isStopping) return START_NOT_STICKY
-
-        val st = controller.state.value
-        val startedFromForegroundReq = intent?.getBooleanExtra(EXTRA_START_FOREGROUND, false) == true
-        val hasActiveMedia = st.currentTrack != null || st.isPlaying || st.isPreparing
-
-        if (!hasActiveMedia && intent?.action != null && intent.action != ACTION_REFRESH) {
-            stopPlaybackAndService(stopController = false)
+        val state = app.playbackController.state.value
+        val track = state.currentTrack
+        if (track == null) {
+            releasePlaybackResources()
+            stopForegroundCompat()
+            stopSelf()
             return START_NOT_STICKY
         }
 
-        if (!hasActiveMedia && !startedFromForegroundReq) {
-            stopPlaybackAndService(stopController = false)
-            return START_NOT_STICKY
-        }
-
-        // If started with startForegroundService(), Android requires calling startForeground()
-        // within a few seconds even if the track hasn't finished initializing yet.
-        syncNotification(
-            st = st,
-            forceForeground = startedFromForegroundReq || st.isPlaying || st.isPreparing,
-            forceRefresh = true
+        val artwork = loadArtworkBitmap(track.artworkPath)
+        syncState(state, track, artwork)
+        val notification = buildNotification(
+            title = track.title,
+            subtitle = "${track.artist} · ${track.qualityBadge}",
+            isPlaying = state.isPlaying,
+            artwork = artwork
         )
-        return if (st.isPlaying || st.isPreparing) START_STICKY else START_NOT_STICKY
+        promoteOrNotify(notification)
+        return START_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val controller = (application as AntuAudioApplication).playbackController
-        if (!controller.state.value.isPlaying && !controller.state.value.isPreparing) {
-            stopPlaybackAndService(stopController = true)
+        val app = application as? AntuAudioApplication
+        val isPlaying = app?.playbackController?.state?.value?.isPlaying == true
+        if (!isPlaying) {
+            releasePlaybackResources()
+            stopForegroundCompat()
+            stopSelf()
         }
         super.onTaskRemoved(rootIntent)
     }
 
-    private fun stopPlaybackAndService(stopController: Boolean) {
-        if (isStopping) return
-        isStopping = true
-        isRunning = false
-
-        artworkLoadJob?.cancel()
-        if (stopController) {
-            val controller = (application as AntuAudioApplication).playbackController
-            controller.stop()
+    override fun onDestroy() {
+        isServiceRunning.set(false)
+        activeInstance = null
+        releasePlaybackResources()
+        runCatching {
+            mediaSession?.isActive = false
+            mediaSession?.release()
         }
-        mediaSession?.isActive = false
-        if (isInForeground) {
-            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-            isInForeground = false
-        }
-        runCatching { notificationManager?.cancel(NOTIF_ID) }
-        stopSelf()
+        mediaSession = null
+        serviceScope.cancel()
+        super.onDestroy()
     }
 
-    private fun syncNotification(st: PlaybackState, forceForeground: Boolean, forceRefresh: Boolean) {
-        if (isStopping) return
+    override fun onBind(intent: Intent?): IBinder? = null
 
-        val track = st.currentTrack
-        val key = SyncKey(
-            trackId = track?.id,
-            title = track?.title ?: getString(R.string.app_name),
-            artist = track?.artist ?: getString(R.string.app_name),
-            album = track?.album ?: "",
-            artworkPath = track?.artworkPath,
-            isPlaying = st.isPlaying,
-            isPreparing = st.isPreparing,
-            durationMs = st.durationMs,
-            speed = if (st.isPlaying) st.playbackSpeed.coerceAtLeast(0.5f) else 0f,
-            badge = track?.qualityBadge ?: "",
-            pipeline = "${st.telemetry.activeEngine.shortName} · ${st.telemetry.activeDecoder.shortName}"
-        )
+    private fun initMediaSession() {
+        val app = application as? AntuAudioApplication ?: return
+        val session = MediaSession(this, "AntuMusicSession").apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    app.playbackController.resume()
+                }
 
-        val posJumped = lastSyncedPosMs < 0L || abs(st.positionMs - lastSyncedPosMs) > SEEK_SYNC_THRESHOLD_MS
-        if (!forceRefresh && !forceForeground && key == lastSyncedKey && !posJumped) {
+                override fun onPause() {
+                    app.playbackController.pause()
+                }
+
+                override fun onSkipToNext() {
+                    app.playbackController.skipNext()
+                }
+
+                override fun onSkipToPrevious() {
+                    app.playbackController.skipPrevious()
+                }
+
+                override fun onStop() {
+                    app.playbackController.stop()
+                }
+
+                override fun onSeekTo(pos: Long) {
+                    app.playbackController.seekTo(pos)
+                }
+            })
+            val openAppIntent = PendingIntent.getActivity(
+                this@AntuPlaybackService,
+                0,
+                Intent(this@AntuPlaybackService, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            setSessionActivity(openAppIntent)
+            isActive = true
+        }
+        mediaSession = session
+        activeInstance = this
+    }
+
+    private fun initWakeLock() {
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        wakeLock = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "AntuMusic::PlaybackWakeLock"
+        ).apply {
+            setReferenceCounted(false)
+        }
+    }
+
+    private fun updateFromState(state: PlaybackState) {
+        val track = state.currentTrack
+        if (track == null) {
+            releasePlaybackResources()
+            stopForegroundCompat()
+            stopSelf()
             return
         }
-
-        val trackChanged = lastSyncedKey?.artworkPath != key.artworkPath
-        lastSyncedKey = key
-        lastSyncedPosMs = st.positionMs
-
-        val artPath = track?.artworkPath
-        if (trackChanged) {
-            artworkLoadJob?.cancel()
-            if (artPath.isNullOrBlank()) {
-                cachedArtworkPath = null
-                cachedArtworkBitmap = null
-            } else if (artPath != cachedArtworkPath) {
-                cachedArtworkPath = null
-                cachedArtworkBitmap = null
-                artworkLoadJob = serviceScope.launch {
-                    val bmp = withContext(Dispatchers.IO) { decodeArtworkThumbnail(artPath) }
-                    if (!isStopping && lastSyncedKey?.artworkPath == artPath) {
-                        cachedArtworkPath = artPath
-                        cachedArtworkBitmap = bmp
-                        publishSessionAndNotification(st, bmp, forceForeground = false)
-                    }
-                }
-            }
-        }
-
-        val activeArtwork = if (artPath != null && artPath == cachedArtworkPath) cachedArtworkBitmap else null
-        publishSessionAndNotification(st, activeArtwork, forceForeground)
-    }
-
-    private fun publishSessionAndNotification(
-        st: PlaybackState,
-        artworkBitmap: Bitmap?,
-        forceForeground: Boolean
-    ) {
-        if (isStopping) return
-
-        val track = st.currentTrack
-        val title = track?.title ?: getString(R.string.app_name)
-        val artist = track?.artist ?: getString(R.string.app_name)
-        val album = track?.album ?: ""
-        val subLine = if (track != null && track.qualityBadge.isNotBlank()) {
-            "$artist · ${track.qualityBadge}"
-        } else if (track != null) {
-            artist
-        } else {
-            getString(R.string.brand_tagline)
-        }
-        val pipelineInfo = "${st.telemetry.activeEngine.shortName} · ${st.telemetry.activeDecoder.shortName}"
-
-        val session = mediaSession
-        if (session != null) {
-            runCatching {
-                session.isActive = track != null || st.isPlaying || st.isPreparing
-                val metaBuilder = MediaMetadata.Builder()
-                    .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                    .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
-                    .putString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST, artist)
-                    .putString(MediaMetadata.METADATA_KEY_ALBUM, album)
-                    .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, title)
-                    .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, subLine)
-                    .putString(MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION, pipelineInfo)
-                    .putLong(MediaMetadata.METADATA_KEY_DURATION, st.durationMs.coerceAtLeast(0L))
-                if (artworkBitmap != null && !artworkBitmap.isRecycled) {
-                    metaBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artworkBitmap)
-                    metaBuilder.putBitmap(MediaMetadata.METADATA_KEY_ART, artworkBitmap)
-                    metaBuilder.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, artworkBitmap)
-                }
-                session.setMetadata(metaBuilder.build())
-            }
-
-            runCatching {
-                val pbState = when {
-                    st.isPreparing -> PlatformPlaybackState.STATE_BUFFERING
-                    st.isPlaying -> PlatformPlaybackState.STATE_PLAYING
-                    track != null -> PlatformPlaybackState.STATE_PAUSED
-                    else -> PlatformPlaybackState.STATE_STOPPED
-                }
-                session.setPlaybackState(
-                    PlatformPlaybackState.Builder()
-                        .setActions(
-                            PlatformPlaybackState.ACTION_PLAY or
-                                PlatformPlaybackState.ACTION_PAUSE or
-                                PlatformPlaybackState.ACTION_PLAY_PAUSE or
-                                PlatformPlaybackState.ACTION_STOP or
-                                PlatformPlaybackState.ACTION_SKIP_TO_NEXT or
-                                PlatformPlaybackState.ACTION_SKIP_TO_PREVIOUS or
-                                PlatformPlaybackState.ACTION_SEEK_TO
-                        )
-                        .setState(
-                            pbState,
-                            st.positionMs.coerceAtLeast(0L),
-                            if (st.isPlaying) st.playbackSpeed.coerceAtLeast(0.5f) else 0f,
-                            SystemClock.elapsedRealtime()
-                        )
-                        .build()
-                )
-            }
-        }
-
-        val notification = buildMediaNotification(
-            st = st,
-            title = title,
-            subtitle = subLine,
-            pipelineInfo = pipelineInfo,
-            artworkBitmap = artworkBitmap,
-            session = session
+        val artwork = loadArtworkBitmap(track.artworkPath)
+        syncState(state, track, artwork)
+        val notification = buildNotification(
+            title = track.title,
+            subtitle = "${track.artist} · ${track.qualityBadge}",
+            isPlaying = state.isPlaying,
+            artwork = artwork
         )
+        val nm = getSystemService(NotificationManager::class.java)
+        checkNotificationHealth(nm)
+        val isActuallyPosted = nm != null && runCatching {
+            nm.activeNotifications.any { it.id == NOTIFICATION_ID }
+        }.getOrDefault(false)
 
-        val shouldBeForeground = forceForeground || st.isPlaying || st.isPreparing
-        if (shouldBeForeground) {
-            val promoted = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-                } else {
-                    startForeground(NOTIF_ID, notification)
+        if (isInForeground && isActuallyPosted) {
+            runCatching { nm.notify(NOTIFICATION_ID, notification) }
+                .onFailure {
+                    Log.w(TAG, "notify() failed: ${it.message}")
+                    logNotifDiagOnce("ERROR", "notify() failed: ${it::class.java.simpleName}: ${it.message}")
                 }
-                true
-            }.getOrDefault(false)
-            isInForeground = promoted
-            // Also post via NotificationManager so updates and initial card rendering
-            // take effect immediately across all Android versions and OEM skins.
-            runCatching { notificationManager?.notify(NOTIF_ID, notification) }
-        } else if (track != null) {
-            if (isInForeground) {
-                runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
-                isInForeground = false
-            }
-            runCatching { notificationManager?.notify(NOTIF_ID, notification) }
         } else {
-            if (isInForeground) {
-                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-                isInForeground = false
-            }
-            runCatching { notificationManager?.cancel(NOTIF_ID) }
+            promoteOrNotify(notification)
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun buildMediaNotification(
-        st: PlaybackState,
+    private fun syncState(state: PlaybackState, track: AudioTrackItem, artwork: Bitmap?) {
+        updateWakeLock(state.isPlaying)
+        updateNoisyReceiver(state.isPlaying)
+        updateMediaSession(state, track, artwork)
+    }
+
+    private fun updateWakeLock(shouldHold: Boolean) {
+        val wl = wakeLock ?: return
+        runCatching {
+            if (shouldHold) {
+                if (!wl.isHeld) wl.acquire(WAKE_LOCK_TIMEOUT_MS)
+            } else {
+                if (wl.isHeld) wl.release()
+            }
+        }
+    }
+
+    private fun updateNoisyReceiver(shouldRegister: Boolean) {
+        if (shouldRegister && !noisyReceiverRegistered) {
+            runCatching {
+                ContextCompat.registerReceiver(
+                    this,
+                    becomingNoisyReceiver,
+                    IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+                noisyReceiverRegistered = true
+            }
+        } else if (!shouldRegister && noisyReceiverRegistered) {
+            runCatching { unregisterReceiver(becomingNoisyReceiver) }
+            noisyReceiverRegistered = false
+        }
+    }
+
+    private fun updateMediaSession(state: PlaybackState, track: AudioTrackItem, artwork: Bitmap?) {
+        val session = mediaSession ?: return
+        val subtitle = "${track.artist} · ${track.qualityBadge}"
+        val metadataBuilder = MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, track.id.toString())
+            .putString(MediaMetadata.METADATA_KEY_TITLE, track.title)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, track.title)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, track.artist)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, subtitle)
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, track.album)
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, state.durationMs.coerceAtLeast(0L))
+        if (artwork != null && !artwork.isRecycled) {
+            metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artwork)
+            metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ART, artwork)
+        }
+        runCatching {
+            session.setMetadata(metadataBuilder.build())
+        }.onFailure { err ->
+            Log.w(TAG, "MediaSession setMetadata failed: ${err.message}")
+            logNotifDiagOnce("WARN", "MediaSession metadata failed: ${err::class.java.simpleName}")
+        }
+
+        val psState = when {
+            state.isPreparing -> PlatformPlaybackState.STATE_BUFFERING
+            state.isPlaying -> PlatformPlaybackState.STATE_PLAYING
+            state.lastError != null -> PlatformPlaybackState.STATE_ERROR
+            else -> PlatformPlaybackState.STATE_PAUSED
+        }
+        val actions = PlatformPlaybackState.ACTION_PLAY or
+            PlatformPlaybackState.ACTION_PAUSE or
+            PlatformPlaybackState.ACTION_PLAY_PAUSE or
+            PlatformPlaybackState.ACTION_SKIP_TO_NEXT or
+            PlatformPlaybackState.ACTION_SKIP_TO_PREVIOUS or
+            PlatformPlaybackState.ACTION_SEEK_TO or
+            PlatformPlaybackState.ACTION_STOP
+        val pbState = PlatformPlaybackState.Builder()
+            .setActions(actions)
+            .setState(
+                psState,
+                state.positionMs.coerceAtLeast(0L),
+                if (state.isPlaying) state.playbackSpeed else 0f,
+                SystemClock.elapsedRealtime()
+            )
+            .build()
+        runCatching {
+            session.setPlaybackState(pbState)
+            session.isActive = true
+        }.onFailure { err ->
+            Log.w(TAG, "MediaSession setPlaybackState failed: ${err.message}")
+            logNotifDiagOnce("WARN", "MediaSession state failed: ${err::class.java.simpleName}")
+        }
+    }
+
+    private fun promoteOrNotify(notification: Notification) {
+        val nm = getSystemService(NotificationManager::class.java)
+        checkNotificationHealth(nm)
+        val promoted = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        }.onFailure { err ->
+            val msg = "startForeground failed: ${err::class.java.simpleName}: ${err.message}"
+            Log.w(TAG, msg)
+            logNotifDiagOnce("ERROR", msg)
+        }.getOrDefault(false)
+
+        if (promoted) {
+            isInForeground = true
+            val posted = nm != null && runCatching {
+                nm.activeNotifications.any { it.id == NOTIFICATION_ID }
+            }.getOrDefault(true)
+            if (posted) {
+                logNotifDiagOnce("INFO", "Media notification active (ch=$CHANNEL_ID)")
+            } else {
+                runCatching { nm?.notify(NOTIFICATION_ID, notification) }
+                logNotifDiagOnce("WARN", "startForeground succeeded but notification missing; re-posted via notify()")
+            }
+        } else {
+            runCatching {
+                nm?.notify(NOTIFICATION_ID, notification)
+            }.onFailure { err ->
+                logNotifDiagOnce("ERROR", "Fallback notify() failed: ${err::class.java.simpleName}: ${err.message}")
+            }
+        }
+    }
+
+    private fun checkNotificationHealth(nm: NotificationManager?) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                logNotifDiagOnce("WARN", "POST_NOTIFICATIONS permission denied")
+                return
+            }
+        }
+        if (nm != null && !nm.areNotificationsEnabled()) {
+            logNotifDiagOnce("WARN", "Notifications disabled in system app settings")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
+            val ch = nm.getNotificationChannel(CHANNEL_ID)
+            if (ch != null && ch.importance == NotificationManager.IMPORTANCE_NONE) {
+                logNotifDiagOnce("WARN", "Channel '$CHANNEL_ID' is blocked in system settings")
+            }
+        }
+    }
+
+    private fun logNotifDiagOnce(level: String, message: String) {
+        val key = "$level:$message"
+        if (lastDiagStatus == key) return
+        lastDiagStatus = key
+        val app = application as? AntuAudioApplication ?: return
+        serviceScope.launch {
+            runCatching { app.repository.logDiagnostic("NOTIF", level, message) }
+        }
+    }
+
+    private fun releasePlaybackResources() {
+        updateWakeLock(false)
+        updateNoisyReceiver(false)
+    }
+
+    private fun stopForegroundCompat() {
+        isInForeground = false
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+    }
+
+    private fun ensureChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            // Clean up legacy IMPORTANCE_LOW channel that OEM ROMs frequently hide from shade/status bar.
+            runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
+            val existing = nm.getNotificationChannel(CHANNEL_ID)
+            if (existing == null) {
+                val ch = NotificationChannel(
+                    CHANNEL_ID,
+                    "Antu Music Playback",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Media playback controls in notification panel and lock screen"
+                    setSound(null, null)
+                    enableVibration(false)
+                    enableLights(false)
+                    setShowBadge(false)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
+                nm.createNotificationChannel(ch)
+            } else if (existing.importance == NotificationManager.IMPORTANCE_NONE) {
+                Log.w(TAG, "Playback notification channel is blocked (IMPORTANCE_NONE)")
+                logNotifDiagOnce("WARN", "Channel '$CHANNEL_ID' is blocked in system settings")
+            }
+        }
+    }
+
+    private fun loadArtworkBitmap(path: String?): Bitmap? {
+        if (path.isNullOrBlank()) {
+            cachedArtworkPath = null
+            cachedArtworkBitmap = null
+            return null
+        }
+        if (path == cachedArtworkPath && cachedArtworkBitmap?.isRecycled == false) {
+            return cachedArtworkBitmap
+        }
+        val decoded = runCatching {
+            val isContentUri = path.startsWith("content://") || path.startsWith("file://")
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            if (isContentUri) {
+                val uri = Uri.parse(path)
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, bounds)
+                }
+            } else {
+                val file = File(path)
+                if (!file.exists() || !file.canRead()) return@runCatching null
+                BitmapFactory.decodeFile(path, bounds)
+            }
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            if (maxDim <= 0) return@runCatching null
+            var sample = 1
+            while (maxDim / sample > 256) sample *= 2
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            if (isContentUri) {
+                val uri = Uri.parse(path)
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, opts)
+                }
+            } else {
+                BitmapFactory.decodeFile(path, opts)
+            }
+        }.getOrNull()
+        cachedArtworkPath = path
+        cachedArtworkBitmap = decoded
+        return decoded
+    }
+
+    private fun buildNotification(
         title: String,
         subtitle: String,
-        pipelineInfo: String,
-        artworkBitmap: Bitmap?,
-        session: MediaSession?
+        isPlaying: Boolean,
+        artwork: Bitmap?
     ): Notification {
-        val openApp = PendingIntent.getActivity(
+        val openAppIntent = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java).apply {
@@ -388,173 +481,146 @@ class AntuPlaybackService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val prevAction = Notification.Action.Builder(
-            Icon.createWithResource(this, R.drawable.ic_notif_prev),
-            "Previous",
-            actionIntent(ACTION_PREV, 1)
-        ).build()
-
-        val playPauseAction = Notification.Action.Builder(
-            Icon.createWithResource(
-                this,
-                if (st.isPlaying) R.drawable.ic_notif_pause else R.drawable.ic_notif_play
-            ),
-            if (st.isPlaying) "Pause" else "Play",
-            actionIntent(ACTION_PLAY_PAUSE, 2)
-        ).build()
-
-        val nextAction = Notification.Action.Builder(
-            Icon.createWithResource(this, R.drawable.ic_notif_next),
-            "Next",
-            actionIntent(ACTION_NEXT, 3)
-        ).build()
-
-        val stopAction = Notification.Action.Builder(
-            Icon.createWithResource(this, R.drawable.ic_notif_close),
-            "Close",
-            actionIntent(ACTION_STOP, 4)
-        ).build()
-
-        val mediaStyle = Notification.MediaStyle().apply {
-            session?.let { setMediaSession(it.sessionToken) }
-            setShowActionsInCompactView(0, 1, 2)
-        }
-
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
+                .setBadgeIconType(Notification.BADGE_ICON_NONE)
         } else {
+            @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
-
-        builder
-            .setSmallIcon(R.drawable.ic_antu_monochrome_glyph)
-            .setContentTitle(title)
-            .setContentText(subtitle)
-            .setSubText(pipelineInfo)
-            .setContentIntent(openApp)
-            .setDeleteIntent(actionIntent(ACTION_STOP, 5))
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setCategory(Notification.CATEGORY_TRANSPORT)
-            .setOnlyAlertOnce(true)
-            .setShowWhen(false)
-            .setOngoing(st.isPlaying || st.isPreparing)
-            .setColor(0xFF353535.toInt())
-            .setStyle(mediaStyle)
-            .addAction(prevAction)
-            .addAction(playPauseAction)
-            .addAction(nextAction)
-            .addAction(stopAction)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         }
 
-        if (artworkBitmap != null && !artworkBitmap.isRecycled) {
-            builder.setLargeIcon(artworkBitmap)
+        val mediaStyle = Notification.MediaStyle()
+            .setShowActionsInCompactView(0, 1, 2)
+        mediaSession?.sessionToken?.let { token ->
+            mediaStyle.setMediaSession(token)
+        }
+
+        val prevIcon = Icon.createWithResource(this, R.drawable.ic_notif_prev)
+        val toggleIcon = Icon.createWithResource(
+            this,
+            if (isPlaying) R.drawable.ic_notif_pause else R.drawable.ic_notif_play
+        )
+        val nextIcon = Icon.createWithResource(this, R.drawable.ic_notif_next)
+        val closeIcon = Icon.createWithResource(this, R.drawable.ic_notif_close)
+
+        builder
+            .setContentTitle(title)
+            .setContentText(subtitle)
+            .setSmallIcon(R.drawable.ic_stat_antu_music)
+            .setCategory(Notification.CATEGORY_TRANSPORT)
+            .setShowWhen(false)
+            .setAutoCancel(false)
+            .setLocalOnly(true)
+            .setContentIntent(openAppIntent)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setOngoing(isPlaying)
+            .setOnlyAlertOnce(true)
+            .setColorized(false)
+            .setStyle(mediaStyle)
+            .addAction(
+                Notification.Action.Builder(
+                    prevIcon,
+                    "Previous",
+                    serviceAction(ACTION_PREV, 1)
+                ).build()
+            )
+            .addAction(
+                Notification.Action.Builder(
+                    toggleIcon,
+                    if (isPlaying) "Pause" else "Play",
+                    serviceAction(ACTION_TOGGLE, 2)
+                ).build()
+            )
+            .addAction(
+                Notification.Action.Builder(
+                    nextIcon,
+                    "Next",
+                    serviceAction(ACTION_NEXT, 3)
+                ).build()
+            )
+            .addAction(
+                Notification.Action.Builder(
+                    closeIcon,
+                    "Close",
+                    serviceAction(ACTION_STOP, 4)
+                ).build()
+            )
+
+        if (artwork != null && !artwork.isRecycled) {
+            builder.setLargeIcon(artwork)
+        }
+        if (!isPlaying) {
+            builder.setDeleteIntent(serviceAction(ACTION_STOP, 4))
         }
 
         return builder.build()
     }
 
-    private fun decodeArtworkThumbnail(path: String): Bitmap? = runCatching {
-        val file = File(path)
-        if (!file.exists() || !file.isFile) return@runCatching null
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(path, bounds)
-        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-        if (maxDim <= 0) return@runCatching null
-        var sampleSize = 1
-        while (maxDim / (sampleSize * 2) >= ARTWORK_MAX_PX) {
-            sampleSize *= 2
-        }
-        val opts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        BitmapFactory.decodeFile(path, opts)
-    }.getOrNull()
-
-    private fun actionIntent(action: String, reqCode: Int): PendingIntent =
-        PendingIntent.getService(
+    private fun serviceAction(action: String, reqCode: Int): PendingIntent {
+        val intent = Intent(this, AntuPlaybackService::class.java).apply { this.action = action }
+        return PendingIntent.getService(
             this,
             reqCode,
-            Intent(this, AntuPlaybackService::class.java).setAction(action),
+            intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.notification_channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.notification_channel_desc)
-                setShowBadge(false)
-                setSound(null, null)
-                enableVibration(false)
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            }
-            notificationManager?.createNotificationChannel(ch)
-        }
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onDestroy() {
-        isRunning = false
-        isStopping = true
-        isInForeground = false
-        stateCollectorJob?.cancel()
-        artworkLoadJob?.cancel()
-        serviceScope.cancel()
-        if (noisyReceiverRegistered) {
-            runCatching { unregisterReceiver(becomingNoisyReceiver) }
-            noisyReceiverRegistered = false
-        }
-        // Do NOT recycle cachedArtworkBitmap — let GC reclaim it safely after SystemUI finishes drawing
-        cachedArtworkBitmap = null
-        cachedArtworkPath = null
-        mediaSession?.isActive = false
-        mediaSession?.release()
-        mediaSession = null
-        super.onDestroy()
     }
 
     companion object {
+        private const val TAG = "AntuPlaybackService"
+        private const val LEGACY_CHANNEL_ID = "antu_music_playback"
         const val CHANNEL_ID = "antu_music_playback_v2"
-        const val NOTIF_ID = 1001
-        private const val ARTWORK_MAX_PX = 512
-        private const val SEEK_SYNC_THRESHOLD_MS = 1500L
+        private const val NOTIFICATION_ID = 1001
+        private const val WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L // 4 hours safety ceiling
 
-        const val EXTRA_START_FOREGROUND = "extra_start_foreground"
-        const val ACTION_PLAY_PAUSE = "com.example.antu.PLAY_PAUSE"
-        const val ACTION_NEXT = "com.example.antu.NEXT"
-        const val ACTION_PREV = "com.example.antu.PREV"
-        const val ACTION_STOP = "com.example.antu.STOP"
-        const val ACTION_REFRESH = "com.example.antu.REFRESH"
+        const val ACTION_UPDATE = "com.example.audio.ACTION_UPDATE"
+        const val ACTION_TOGGLE = "com.example.audio.ACTION_TOGGLE"
+        const val ACTION_NEXT = "com.example.audio.ACTION_NEXT"
+        const val ACTION_PREV = "com.example.audio.ACTION_PREV"
+        const val ACTION_STOP = "com.example.audio.ACTION_STOP"
+
+        private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        private val isServiceRunning = AtomicBoolean(false)
 
         @Volatile
-        var isRunning: Boolean = false
-            private set
+        private var activeInstance: AntuPlaybackService? = null
 
-        fun ensureStartedOrRefreshed(context: Context, startForeground: Boolean = true) {
+        fun startOrUpdate(context: Context, allowStartFromBackground: Boolean = false) {
+            val existing = activeInstance
+            val app = context.applicationContext as? AntuAudioApplication
+            if (isServiceRunning.get() && existing != null && app != null) {
+                if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                    existing.updateFromState(app.playbackController.state.value)
+                } else {
+                    mainHandler.post {
+                        activeInstance?.updateFromState(app.playbackController.state.value)
+                    }
+                }
+                return
+            }
+            if (!allowStartFromBackground && !isServiceRunning.get()) return
             val intent = Intent(context, AntuPlaybackService::class.java).apply {
-                action = ACTION_REFRESH
-                putExtra(EXTRA_START_FOREGROUND, startForeground)
+                action = ACTION_UPDATE
             }
             runCatching {
-                if (startForeground) {
-                    ContextCompat.startForegroundService(context, intent)
-                } else if (isRunning) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
                     context.startService(intent)
                 }
-            }.onFailure {
-                // Fallback if startForegroundService throws in restricted background state
-                runCatching {
-                    if (isRunning) context.startService(intent)
-                }
+            }.onFailure { err ->
+                Log.w(TAG, "Unable to start AntuPlaybackService: ${err.message}")
             }
+        }
+
+        fun stop(context: Context) {
+            activeInstance?.releasePlaybackResources()
+            val intent = Intent(context, AntuPlaybackService::class.java)
+            runCatching { context.stopService(intent) }
         }
     }
 }

@@ -5,6 +5,8 @@ import android.net.Uri
 import com.example.core.model.AudioDecoderId
 import com.example.core.model.AudioTrackItem
 import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileInputStream
 import java.io.InputStream
 import kotlin.math.max
 import kotlin.math.min
@@ -116,7 +118,7 @@ class DsdDecoder : AudioDecoder {
         stream?.close()
         val ctx = contextRef ?: return
         val uri = trackUri ?: return
-        val raw = ctx.contentResolver.openInputStream(uri)
+        val raw = openInputStreamCompat(ctx, uri)
             ?: throw IllegalStateException("Unable to open DSD stream for $uri")
         val input = BufferedInputStream(raw, 65536)
 
@@ -177,7 +179,8 @@ class DsdDecoder : AudioDecoder {
                     val lBit = ((dsfBlock[byteIdx].toInt() ushr shift) and 1)
                     sumL += if (lBit == 1) 1 else -1
                     if (channels >= 2) {
-                        val rBit = ((dsfBlock[blockSizePerChannel + byteIdx].toInt() ushr shift) and 1)
+                        val rBase = dsfBytesValidInBlock.coerceAtMost(blockSizePerChannel)
+                        val rBit = ((dsfBlock[rBase + byteIdx].toInt() ushr shift) and 1)
                         sumR += if (rBit == 1) 1 else -1
                     } else {
                         sumR = sumL
@@ -188,9 +191,14 @@ class DsdDecoder : AudioDecoder {
                 val bytesPerDec = max(1, dec / 8)
                 for (byteStep in 0 until bytesPerDec) {
                     if (dffPos + channels > dffLen) {
-                        dffLen = input.read(dffBuf, 0, dffBuf.size)
+                        val leftover = (dffLen - dffPos).coerceAtLeast(0)
+                        if (leftover > 0 && dffPos > 0) {
+                            System.arraycopy(dffBuf, dffPos, dffBuf, 0, leftover)
+                        }
                         dffPos = 0
-                        if (dffLen <= 0) {
+                        val read = input.read(dffBuf, leftover, dffBuf.size - leftover)
+                        dffLen = if (read > 0) leftover + read else leftover
+                        if (dffPos + channels > dffLen) {
                             gotBits = false
                             break
                         }
@@ -238,7 +246,8 @@ class DsdDecoder : AudioDecoder {
     }
 
     override fun seekTo(positionMs: Long) {
-        val target = ((positionMs * outputPcmRate) / 1000L).coerceIn(0L, max(0L, totalPcmFrames))
+        val rawTarget = (positionMs.coerceAtLeast(0L) * outputPcmRate) / 1000L
+        val target = if (totalPcmFrames > 0L) rawTarget.coerceIn(0L, totalPcmFrames) else rawTarget
         runCatching { openDataStream(target) }
     }
 
@@ -265,8 +274,16 @@ class DsdDecoder : AudioDecoder {
             else -> "DSD64"
         }
 
+        private fun openInputStreamCompat(context: Context, uri: Uri): InputStream? {
+            return when {
+                uri.scheme == "file" -> uri.path?.let { FileInputStream(File(it)) }
+                uri.scheme.isNullOrBlank() && uri.toString().startsWith("/") -> FileInputStream(File(uri.toString()))
+                else -> context.contentResolver.openInputStream(uri)
+            }
+        }
+
         fun readHeader(context: Context, uri: Uri): DsdHeader? = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { input ->
+            openInputStreamCompat(context, uri)?.use { input ->
                 val head = ByteArray(12)
                 if (!readExact(input, head, 12)) return null
                 val magic = String(head, 0, 4, Charsets.US_ASCII)
@@ -330,14 +347,16 @@ class DsdDecoder : AudioDecoder {
                         var p = 4 // skip "SND "
                         while (p + 12 <= propBuf.size) {
                             val subId = String(propBuf, p, 4, Charsets.US_ASCII)
-                            val subSize = readBeU64(propBuf, p + 4).toInt()
+                            val subSizeRaw = readBeU64(propBuf, p + 4)
+                            if (subSizeRaw < 0L || subSizeRaw > propBuf.size.toLong()) break
+                            val subSize = subSizeRaw.toInt()
                             p += 12
                             if (subId == "FS  " && p + 4 <= propBuf.size) {
                                 sampleRate = readBeU32(propBuf, p).toInt()
                             } else if (subId == "CHNL" && p + 2 <= propBuf.size) {
                                 channels = ((propBuf[p].toInt() and 0xFF) shl 8) or (propBuf[p + 1].toInt() and 0xFF)
                             }
-                            p += subSize
+                            p += subSize + (subSize and 1)
                         }
                         pos += propBuf.size
                         val rem = size - propBuf.size

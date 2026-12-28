@@ -21,12 +21,15 @@ class AudioTrackEngine(
     private val forceLowLatency: Boolean = false
 ) : AudioEngine {
 
+    @Volatile
     private var track: AudioTrack? = null
+    private val lifecycleLock = Any()
     private var activeEncoding = AudioFormat.ENCODING_PCM_16BIT
     private var activeEncodingLabel = "PCM 16-bit"
     private var activeSampleRate = 48000
     private var activeBufferFrames = 0
     private var volume = 1.0f
+    private val framesWrittenSinceFlush = java.util.concurrent.atomic.AtomicLong(0L)
 
     private var pcm16Scratch = ShortArray(8192)
     private var pcm24Scratch = ByteArray(16384)
@@ -62,7 +65,9 @@ class AudioTrackEngine(
                 val minBytes = AudioTrack.getMinBufferSize(sr, chMask, enc)
                 if (minBytes <= 0) continue
                 val multiplier = if (forceLowLatency || config.lowLatency) 2 else 4
-                val bufferBytes = max(minBytes * multiplier, 4096)
+                val frameBytes = bytesPerSample(enc) * 2
+                val rawBufferBytes = max(minBytes * multiplier, 4096)
+                val bufferBytes = ((rawBufferBytes + frameBytes - 1) / frameBytes) * frameBytes
 
                 val attrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -105,11 +110,14 @@ class AudioTrackEngine(
         }
         finalTrack.setVolume(volume)
 
-        track = finalTrack
+        synchronized(lifecycleLock) {
+            track = finalTrack
+        }
         activeEncoding = chosenEnc
         activeEncodingLabel = encodingLabel(chosenEnc)
         activeSampleRate = chosenSr
         activeBufferFrames = bufFrames
+        framesWrittenSinceFlush.set(0L)
 
         val latencyMs = ((bufFrames.toDouble() / chosenSr) * 1000.0).toInt()
         return EngineCapabilities(
@@ -140,11 +148,15 @@ class AudioTrackEngine(
             val t = track ?: return
             t.pause()
             t.flush()
+            framesWrittenSinceFlush.set(0L)
         }
     }
 
     override fun flush() {
-        runCatching { track?.flush() }
+        runCatching {
+            track?.flush()
+            framesWrittenSinceFlush.set(0L)
+        }
     }
 
     override fun setVolume(volume: Float) {
@@ -205,6 +217,9 @@ class AudioTrackEngine(
                 if (res < 0) res else res / 2
             }
         }
+        if (rawResult > 0) {
+            framesWrittenSinceFlush.addAndGet(rawResult.toLong())
+        }
         return rawResult
     }
 
@@ -216,13 +231,24 @@ class AudioTrackEngine(
     override fun getPlaybackHeadFrames(): Long =
         runCatching { track?.playbackHeadPosition?.toLong()?.and(0xFFFFFFFFL) ?: 0L }.getOrDefault(0L)
 
+    override fun getQueuedFrames(): Int {
+        val written = framesWrittenSinceFlush.get()
+        val head = getPlaybackHeadFrames()
+        val queued = (written - head).coerceIn(0L, activeBufferFrames.toLong().coerceAtLeast(0L))
+        return queued.toInt()
+    }
+
     override fun release() {
+        val toRelease = synchronized(lifecycleLock) {
+            val t = track
+            track = null
+            t
+        } ?: return
         runCatching {
-            track?.pause()
-            track?.flush()
-            track?.release()
+            toRelease.pause()
+            toRelease.flush()
+            toRelease.release()
         }
-        track = null
     }
 
     private fun pickEncoding(preferred: BitDepthEncoding, sourceBitDepth: Int): Int {

@@ -95,7 +95,8 @@ FfmpegStreamInfo FFmpegDecoder::open(const std::string& pathOrUrl,
         return info;
     }
 
-    const int32_t outRate = (targetSampleRateHz > 0) ? targetSampleRateHz : codecCtx->sample_rate;
+    const int32_t inRate = (codecCtx->sample_rate > 0) ? codecCtx->sample_rate : 48000;
+    const int32_t outRate = (targetSampleRateHz > 0) ? targetSampleRateHz : inRate;
     mTargetSampleRate = std::max(8000, std::min(384000, outRate));
 
     SwrContext* swrCtx = nullptr;
@@ -114,7 +115,7 @@ FfmpegStreamInfo FFmpegDecoder::open(const std::string& pathOrUrl,
         mTargetSampleRate,
         &inLayout,
         codecCtx->sample_fmt,
-        codecCtx->sample_rate,
+        inRate,
         0,
         nullptr
     );
@@ -130,7 +131,7 @@ FfmpegStreamInfo FFmpegDecoder::open(const std::string& pathOrUrl,
         mTargetSampleRate,
         inChLayout,
         codecCtx->sample_fmt,
-        codecCtx->sample_rate,
+        inRate,
         0,
         nullptr
     );
@@ -151,6 +152,8 @@ FfmpegStreamInfo FFmpegDecoder::open(const std::string& pathOrUrl,
     mFrame = av_frame_alloc();
     mPacket = av_packet_alloc();
     mAudioStreamIndex = streamIdx;
+    mSentEofFlush = false;
+    mDrainedSwr = false;
 
     info.ok = true;
     info.sampleRateHz = mTargetSampleRate;
@@ -159,7 +162,10 @@ FfmpegStreamInfo FFmpegDecoder::open(const std::string& pathOrUrl,
 #else
     info.channels = std::max(1, codecCtx->channels);
 #endif
-    info.sourceBitDepth = av_get_bytes_per_sample(codecCtx->sample_fmt) * 8;
+    int32_t bitDepth = codecCtx->bits_per_raw_sample;
+    if (bitDepth <= 0) bitDepth = codecCtx->bits_per_coded_sample;
+    if (bitDepth <= 0) bitDepth = av_get_bytes_per_sample(codecCtx->sample_fmt) * 8;
+    info.sourceBitDepth = (bitDepth > 0) ? bitDepth : 16;
     info.durationMs = (fmtCtx->duration > 0) ? (fmtCtx->duration / (AV_TIME_BASE / 1000)) : 0;
     info.codecName = decoder->name ? decoder->name : "ffmpeg";
     LOGI("Opened FFmpeg audio stream: codec=%s sr=%d depth=%d dur=%lldms",
@@ -204,20 +210,47 @@ int32_t FFmpegDecoder::decodeToStereoFloat(float* outStereoFloat, int32_t maxFra
             continue;
         }
         if (ret == AVERROR_EOF) {
+            if (!mDrainedSwr && produced < maxFrames) {
+                uint8_t* outPlanes[1] = { reinterpret_cast<uint8_t*>(outStereoFloat + produced * 2) };
+                int flushed = swr_convert(swrCtx, outPlanes, maxFrames - produced, nullptr, 0);
+                if (flushed > 0) {
+                    produced += flushed;
+                    continue;
+                }
+                mDrainedSwr = true;
+            }
             return produced > 0 ? produced : -1;
         }
         if (ret != AVERROR(EAGAIN)) {
-            return -1;
+            return produced > 0 ? produced : -1;
         }
 
         // Read next audio packet
         int readRet = av_read_frame(fmtCtx, pkt);
         if (readRet < 0) {
-            avcodec_send_packet(codecCtx, nullptr); // flush decoder
-            continue;
+            if (!mSentEofFlush) {
+                mSentEofFlush = true;
+                int flushRet = avcodec_send_packet(codecCtx, nullptr);
+                if (flushRet >= 0 || flushRet == AVERROR(EAGAIN)) {
+                    continue;
+                }
+            }
+            if (!mDrainedSwr && produced < maxFrames) {
+                uint8_t* outPlanes[1] = { reinterpret_cast<uint8_t*>(outStereoFloat + produced * 2) };
+                int flushed = swr_convert(swrCtx, outPlanes, maxFrames - produced, nullptr, 0);
+                if (flushed > 0) {
+                    produced += flushed;
+                    continue;
+                }
+                mDrainedSwr = true;
+            }
+            return produced > 0 ? produced : -1;
         }
         if (pkt->stream_index == mAudioStreamIndex) {
-            avcodec_send_packet(codecCtx, pkt);
+            int sendRet = avcodec_send_packet(codecCtx, pkt);
+            if (sendRet < 0 && sendRet != AVERROR(EAGAIN) && sendRet != AVERROR_EOF) {
+                LOGW("FFmpeg avcodec_send_packet skipped corrupt packet (err=%d)", sendRet);
+            }
         }
         av_packet_unref(pkt);
     }
@@ -285,6 +318,8 @@ bool FFmpegDecoder::seekToMs(int64_t targetMs) {
         if (mSwrCtx) {
             swr_init(static_cast<SwrContext*>(mSwrCtx));
         }
+        mSentEofFlush = false;
+        mDrainedSwr = false;
         return true;
     }
     return false;
@@ -321,6 +356,8 @@ void FFmpegDecoder::close() {
         avformat_close_input(&fc);
         mFormatCtx = nullptr;
     }
+    mSentEofFlush = false;
+    mDrainedSwr = false;
 #endif
     mAudioStreamIndex = -1;
 }

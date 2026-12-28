@@ -52,7 +52,11 @@ class MediaCodecDecoder : AudioDecoder {
         try {
             ext = MediaExtractor()
             val uri = Uri.parse(track.uriString)
-            ext.setDataSource(context, uri, null)
+            if (uri.scheme.isNullOrBlank() && track.uriString.startsWith("/")) {
+                ext.setDataSource(track.uriString)
+            } else {
+                ext.setDataSource(context, uri, null)
+            }
 
             var audioTrackIndex = -1
             var format: MediaFormat? = null
@@ -102,6 +106,8 @@ class MediaCodecDecoder : AudioDecoder {
             val bits = when {
                 format.containsKey("bits-per-sample") -> format.getInteger("bits-per-sample").coerceAtLeast(8)
                 pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT -> 32
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && pcmEncoding == AudioFormat.ENCODING_PCM_32BIT -> 32
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && pcmEncoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> 24
                 pcmEncoding == AudioFormat.ENCODING_PCM_8BIT -> 8
                 track.bitDepth > 0 -> track.bitDepth
                 else -> 16
@@ -136,6 +142,14 @@ class MediaCodecDecoder : AudioDecoder {
     }
 
     private fun configureDecoderWithFallback(mime: String, format: MediaFormat): MediaCodec {
+        val originalPcmEncoding = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            format.containsKey(MediaFormat.KEY_PCM_ENCODING)
+        ) {
+            format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+        } else {
+            null
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             val floatAttempt = runCatching {
                 val candidate = MediaCodec.createDecoderByType(mime)
@@ -150,8 +164,26 @@ class MediaCodecDecoder : AudioDecoder {
             }.getOrNull()
             if (floatAttempt != null) return floatAttempt
 
-            // Retry with decoder default PCM encoding (e.g., 16-bit) when OEM codecs reject float
-            runCatching { format.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT) }
+            // Retry with explicit 16-bit PCM when OEM codecs reject float output
+            val pcm16Attempt = runCatching {
+                val candidate = MediaCodec.createDecoderByType(mime)
+                try {
+                    format.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                    candidate.configure(format, null, null, 0)
+                    candidate
+                } catch (t: Throwable) {
+                    runCatching { candidate.release() }
+                    throw t
+                }
+            }.getOrNull()
+            if (pcm16Attempt != null) return pcm16Attempt
+
+            // Some OEM codecs reject any explicit KEY_PCM_ENCODING; restore original or unset it
+            if (originalPcmEncoding != null) {
+                runCatching { format.setInteger(MediaFormat.KEY_PCM_ENCODING, originalPcmEncoding) }
+            } else {
+                runCatching { format.removeKey(MediaFormat.KEY_PCM_ENCODING) }
+            }
         }
         val fallbackCodec = MediaCodec.createDecoderByType(mime)
         try {
@@ -235,9 +267,11 @@ class MediaCodecDecoder : AudioDecoder {
         dstOffsetFrames: Int,
         dstSpaceFrames: Int
     ): Int {
-        val bps = when (pcmEncoding) {
-            AudioFormat.ENCODING_PCM_FLOAT -> 4
-            AudioFormat.ENCODING_PCM_8BIT -> 1
+        val bps = when {
+            pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT -> 4
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && pcmEncoding == AudioFormat.ENCODING_PCM_32BIT -> 4
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && pcmEncoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> 3
+            pcmEncoding == AudioFormat.ENCODING_PCM_8BIT -> 1
             else -> 2
         }
         val frameBytes = bps * channels
@@ -295,12 +329,23 @@ class MediaCodecDecoder : AudioDecoder {
         return directWritten
     }
 
-    private fun readSampleAsFloat(buf: java.nio.ByteBuffer): Float = when (pcmEncoding) {
-        AudioFormat.ENCODING_PCM_FLOAT -> {
+    private fun readSampleAsFloat(buf: java.nio.ByteBuffer): Float = when {
+        pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT -> {
             val v = buf.float
             if (v.isFinite()) v.coerceIn(-1f, 1f) else 0f
         }
-        AudioFormat.ENCODING_PCM_8BIT -> ((buf.get().toInt() and 0xFF) - 128) / 128f
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && pcmEncoding == AudioFormat.ENCODING_PCM_32BIT -> {
+            (buf.int.toDouble() / 2147483648.0).toFloat()
+        }
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && pcmEncoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+            val b0 = buf.get().toInt() and 0xFF
+            val b1 = buf.get().toInt() and 0xFF
+            val b2 = buf.get().toInt() and 0xFF
+            var v = b0 or (b1 shl 8) or (b2 shl 16)
+            if ((v and 0x800000) != 0) v = v or -0x1000000
+            v / 8388608f
+        }
+        pcmEncoding == AudioFormat.ENCODING_PCM_8BIT -> ((buf.get().toInt() and 0xFF) - 128) / 128f
         else -> buf.short / 32768f
     }
 

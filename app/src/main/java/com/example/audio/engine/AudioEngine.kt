@@ -40,5 +40,7 @@ interface AudioEngine {
 
     fun getUnderrunCount(): Int
     fun getPlaybackHeadFrames(): Long
+    /** Number of frames currently buffered ahead of the audio callback / hardware output. */
+    fun getQueuedFrames(): Int = 0
     fun release()
 }

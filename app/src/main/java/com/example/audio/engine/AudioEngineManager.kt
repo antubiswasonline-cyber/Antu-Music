@@ -181,6 +181,15 @@ object AudioEngineManager {
                 id = AudioEngineId.AUDIOTRACK_LOW_LATENCY,
                 forceLowLatency = true
             )
+            AudioEngineId.FFMPEG_CUSTOM -> {
+                if (!FfmpegNativeBridge.isFfmpegLinked()) {
+                    throw IllegalStateException("FFmpeg native libraries are not linked in this build")
+                }
+                AudioTrackEngine(
+                    id = AudioEngineId.FFMPEG_CUSTOM,
+                    forceLowLatency = false
+                )
+            }
             else -> AudioTrackEngine(
                 id = AudioEngineId.AUDIOTRACK_PRO,
                 forceLowLatency = false
@@ -391,10 +400,21 @@ object AudioEngineManager {
                 mp.stop()
                 mp.release()
                 val passed = playing || dur > 0L
+                val summary = if (passed) {
+                    "PASS · Prepared & played ${dur}ms WAV via MediaPlayer"
+                } else {
+                    "FAIL · MediaPlayer did not enter playing state"
+                }
+                updateEngineStatus(
+                    id,
+                    if (passed) EngineRuntimeStatus.AVAILABLE else EngineRuntimeStatus.ERROR,
+                    summary,
+                    if (passed) null else "MediaPlayer playback inactive"
+                )
                 EngineTestResult(
                     id = id,
                     passed = passed,
-                    summary = if (passed) "PASS · Prepared & played ${dur}ms WAV via MediaPlayer" else "FAIL · MediaPlayer did not enter playing state",
+                    summary = summary,
                     sampleRateHz = 44100,
                     encodingLabel = "Platform Managed (WAV PCM16)"
                 )
@@ -504,8 +524,13 @@ object AudioEngineManager {
             engine = null
 
             val passed = accepted > 0
+            val enginePrefix = if (id == AudioEngineId.FFMPEG_CUSTOM) {
+                "PASS · FFmpeg C++ Pipeline · "
+            } else {
+                "PASS · "
+            }
             val summary = if (passed) {
-                "PASS · ${caps.sampleRateHz}Hz · ${caps.actualEncodingLabel} · buf=${caps.bufferFrames}f · ~${caps.latencyEstimateMs}ms · xrun=$underruns"
+                "${enginePrefix}${caps.sampleRateHz}Hz · ${caps.actualEncodingLabel} · buf=${caps.bufferFrames}f · ~${caps.latencyEstimateMs}ms · xrun=$underruns"
             } else {
                 "FAIL · Engine accepted 0 PCM frames"
             }

@@ -123,6 +123,7 @@ fun AudioLabScreen(
     onPlayTestSignal: (ReferenceTestSignal) -> Unit,
     spectrumViewMode: Int = 0,
     onSpectrumViewModeChange: (Int) -> Unit = {},
+    suspendGlSurface: Boolean = false,
     gestureControlsEnabled: Boolean = true,
     bottomContentPadding: androidx.compose.ui.unit.Dp = 16.dp
 ) {
@@ -244,27 +245,61 @@ fun AudioLabScreen(
                     }
                     BitPerfectBadge(playbackState.telemetry.bitPerfectReport.status)
                 }
-                Row(
+                val activeEngine = playbackState.telemetry.activeEngine
+                val nonPcmLabel = if (playbackState.isPlaying &&
+                    (activeEngine == AudioEngineId.PLATFORM_MEDIA || activeEngine == AudioEngineId.LIBVLC_BACKEND)
+                ) {
+                    activeEngine.shortName
+                } else null
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(vizHeight),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    contentAlignment = Alignment.Center
                 ) {
-                    OpenGlSpectrumView(
-                        spectrum = spectrum,
-                        mode = selectedSpectrumMode,
-                        peakLeftDb = playbackState.telemetry.peakLeftDb,
-                        peakRightDb = playbackState.telemetry.peakRightDb,
-                        rmsLeftDb = playbackState.telemetry.rmsLeftDb,
-                        rmsRightDb = playbackState.telemetry.rmsRightDb,
-                        backgroundColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                        onFpsUpdated = { fps -> labFps = fps },
-                        modifier = Modifier
-                            .weight(1.3f)
-                            .fillMaxSize()
-                            .testTag("lab_gl_spectrum")
-                    )
-                    LiveWaveformCanvas(waveform, modifier = Modifier.weight(0.7f).fillMaxSize())
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (!suspendGlSurface) {
+                            OpenGlSpectrumView(
+                                spectrum = spectrum,
+                                mode = selectedSpectrumMode,
+                                peakLeftDb = playbackState.telemetry.peakLeftDb,
+                                peakRightDb = playbackState.telemetry.peakRightDb,
+                                rmsLeftDb = playbackState.telemetry.rmsLeftDb,
+                                rmsRightDb = playbackState.telemetry.rmsRightDb,
+                                backgroundColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                onFpsUpdated = { fps -> labFps = fps },
+                                modifier = Modifier
+                                    .weight(1.3f)
+                                    .fillMaxSize()
+                                    .testTag("lab_gl_spectrum")
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1.3f)
+                                    .fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerLow, RoundedCornerShape(16.dp))
+                            )
+                        }
+                        LiveWaveformCanvas(waveform, modifier = Modifier.weight(0.7f).fillMaxSize())
+                    }
+                    if (nonPcmLabel != null) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.92f)
+                        ) {
+                            Text(
+                                text = "No PCM tap on $nonPcmLabel · switch engine for live FFT",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
                 }
                 Row(
                     modifier = Modifier
