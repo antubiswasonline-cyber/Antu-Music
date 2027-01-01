@@ -5,48 +5,52 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material.icons.rounded.Waves
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -55,18 +59,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.example.R
+import androidx.compose.ui.unit.sp
 import com.example.audio.engine.EngineTestResult
 import com.example.core.model.AudioDecoderId
 import com.example.core.model.AudioEngineId
@@ -88,17 +93,29 @@ import com.example.ui.components.LiveWaveformCanvas
 import com.example.ui.components.formatSampleRate
 import com.example.ui.components.gl.OpenGlSpectrumView
 import com.example.ui.components.gl.SpectrumViewMode
-import com.example.ui.theme.SignalCyan
+import com.example.ui.theme.JetBrainsMonoFont
+import com.example.ui.theme.SignalCrimson
 import com.example.ui.theme.SignalEmerald
 
-private enum class LabSection(val label: String) {
-    ENGINES("Engines"),
-    DECODERS("Decoders"),
-    SIGNALS("Signals"),
-    OUTPUTS("USB / Output"),
-    FORMATS("Formats")
+private enum class LabSection(
+    val label: String,
+    val icon: ImageVector
+) {
+    ENGINES("Engines", Icons.Rounded.Memory),
+    DECODERS("Codecs", Icons.Rounded.Tune),
+    SIGNALS("Signals", Icons.Rounded.Waves),
+    OUTPUTS("Out", Icons.Rounded.Usb),
+    FORMATS("Matrix", Icons.Rounded.Layers)
 }
 
+/**
+ * Obsidian Studio Instrumentation Deck (Portrait-locked):
+ * - Header with Re-probe & Export icon actions on the right
+ * - Hairline-bordered Live Signal Monitor bezel
+ *   (ALL visualizations — OpenGlSpectrumView, LiveWaveformCanvas, DbMeterBar — UNCHANGED!)
+ * - Crisp underlined 5-tab navigation strip
+ * - Precision hairline-bordered Engine / Codec / Output / Format spec cards & Signal list
+ */
 @Composable
 fun AudioLabScreen(
     settings: UserSettings,
@@ -125,20 +142,16 @@ fun AudioLabScreen(
     onSpectrumViewModeChange: (Int) -> Unit = {},
     suspendGlSurface: Boolean = false,
     gestureControlsEnabled: Boolean = true,
-    bottomContentPadding: androidx.compose.ui.unit.Dp = 16.dp
+    bottomContentPadding: Dp = 16.dp
 ) {
     var activeSection by remember { mutableStateOf(LabSection.ENGINES) }
     var labFps by remember { mutableIntStateOf(60) }
     val selectedSpectrumMode = remember(spectrumViewMode) { SpectrumViewMode.fromId(spectrumViewMode) }
-    val chipRowState = rememberLazyListState()
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val swipeThresholdPx = remember(density) { with(density) { 64.dp.toPx() } }
-
-    LaunchedEffect(activeSection) {
-        val idx = LabSection.entries.indexOf(activeSection)
-        if (idx >= 0) chipRowState.animateScrollToItem(idx)
-    }
+    val cs = MaterialTheme.colorScheme
+    val hairline = cs.outlineVariant.copy(alpha = 0.5f)
 
     val labSwipeModifier = if (gestureControlsEnabled) {
         Modifier.pointerInput(activeSection, swipeThresholdPx) {
@@ -166,55 +179,75 @@ fun AudioLabScreen(
                 }
             )
         }
-    } else {
-        Modifier
-    }
+    } else Modifier
 
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-    ) {
-        val isWideLab = maxWidth >= 680.dp
-        val vizHeight = if (isWideLab) 144.dp else 108.dp
     Column(
         modifier = Modifier
-            .fillMaxSize(),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .fillMaxSize()
+            .background(cs.background)
     ) {
-        // Pinned Header (swipe L/R to cycle lab sections)
-        Column(
+        // 1. Pinned Studio Header with Re-probe & Export actions
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 1120.dp)
                 .then(labSwipeModifier)
-                .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+                .padding(start = 18.dp, end = 6.dp, top = 8.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                "Audio Lab",
-                style = MaterialTheme.typography.headlineLarge,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Text(
-                "Engines, native decoders, USB DAC hardware & codec matrix",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Audio Lab",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = cs.onBackground,
+                    maxLines = 1
+                )
+                Text(
+                    text = "Engines, codecs & live signal telemetry",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onReprobeEngines,
+                modifier = Modifier.testTag("lab_reprobe_engines_btn")
+            ) {
+                Icon(
+                    Icons.Rounded.Refresh,
+                    contentDescription = "Re-probe audio engines",
+                    tint = cs.primary,
+                    modifier = Modifier.size(21.dp)
+                )
+            }
+            IconButton(
+                onClick = onShareDiagnostics,
+                modifier = Modifier.testTag("lab_export_report_btn")
+            ) {
+                Icon(
+                    Icons.Rounded.Share,
+                    contentDescription = "Export diagnostic report",
+                    tint = cs.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
 
-        // Pinned Live Signal Monitor Card
+        HorizontalDivider(thickness = 0.75.dp, color = hairline)
+
+        // 2. Ultra-Compact Live Signal Monitor Bezel (keeps OpenGL + Waveform visualizations!)
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 1120.dp)
-                .padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            tonalElevation = 2.dp
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            shape = RoundedCornerShape(14.dp),
+            color = cs.surfaceContainerLow,
+            border = BorderStroke(0.75.dp, hairline)
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -222,44 +255,55 @@ fun AudioLabScreen(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f, fill = false)
                     ) {
                         Text(
-                            "LIVE SIGNAL MONITOR",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
+                            text = "MONITOR",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.8.sp,
+                                fontSize = 10.sp
+                            ),
+                            color = cs.primary,
+                            maxLines = 1
                         )
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(cs.surfaceContainerHigh)
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
                         ) {
                             Text(
                                 text = "$labFps FPS",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                                    .testTag("lab_gl_fps")
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFont,
+                                    fontSize = 9.sp
+                                ),
+                                color = cs.onSurfaceVariant,
+                                maxLines = 1,
+                                modifier = Modifier.testTag("lab_gl_fps")
                             )
                         }
                     }
+                    Spacer(Modifier.width(6.dp))
                     BitPerfectBadge(playbackState.telemetry.bitPerfectReport.status)
                 }
+
                 val activeEngine = playbackState.telemetry.activeEngine
                 val nonPcmLabel = if (playbackState.isPlaying &&
                     (activeEngine == AudioEngineId.PLATFORM_MEDIA || activeEngine == AudioEngineId.LIBVLC_BACKEND)
-                ) {
-                    activeEngine.shortName
-                } else null
+                ) activeEngine.shortName else null
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(vizHeight),
+                        .height(50.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
                         modifier = Modifier.fillMaxSize(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         if (!suspendGlSurface) {
                             OpenGlSpectrumView(
@@ -269,502 +313,621 @@ fun AudioLabScreen(
                                 peakRightDb = playbackState.telemetry.peakRightDb,
                                 rmsLeftDb = playbackState.telemetry.rmsLeftDb,
                                 rmsRightDb = playbackState.telemetry.rmsRightDb,
-                                backgroundColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                backgroundColor = cs.surfaceContainerLow,
                                 onFpsUpdated = { fps -> labFps = fps },
                                 modifier = Modifier
-                                    .weight(1.3f)
+                                    .weight(1.35f)
                                     .fillMaxSize()
                                     .testTag("lab_gl_spectrum")
                             )
                         } else {
                             Box(
                                 modifier = Modifier
-                                    .weight(1.3f)
+                                    .weight(1.35f)
                                     .fillMaxSize()
-                                    .background(MaterialTheme.colorScheme.surfaceContainerLow, RoundedCornerShape(16.dp))
+                                    .background(cs.surfaceContainerLow, RoundedCornerShape(10.dp))
                             )
                         }
-                        LiveWaveformCanvas(waveform, modifier = Modifier.weight(0.7f).fillMaxSize())
+                        LiveWaveformCanvas(waveform, modifier = Modifier.weight(0.65f).fillMaxSize())
                     }
                     if (nonPcmLabel != null) {
                         Surface(
                             shape = RoundedCornerShape(50),
-                            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.92f)
+                            color = cs.surfaceContainerHighest.copy(alpha = 0.94f),
+                            border = BorderStroke(0.75.dp, hairline)
                         ) {
                             Text(
-                                text = "No PCM tap on $nonPcmLabel · switch engine for live FFT",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                text = "No PCM tap on $nonPcmLabel",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = cs.onSurfaceVariant,
                                 maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                             )
                         }
                     }
                 }
+
+                // Side-by-side slim L/R meters + inline mode pills
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    SpectrumViewMode.entries.forEach { entry ->
-                        FilterChip(
-                            selected = entry == selectedSpectrumMode,
-                            onClick = { onSpectrumViewModeChange(entry.id) },
-                            label = { Text(entry.shortLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
-                            shape = RoundedCornerShape(50),
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
-                                selectedLabelColor = MaterialTheme.colorScheme.primary
+                    DbMeterBar("L", playbackState.telemetry.peakLeftDb, playbackState.telemetry.rmsLeftDb, modifier = Modifier.weight(1f))
+                    DbMeterBar("R", playbackState.telemetry.peakRightDb, playbackState.telemetry.rmsRightDb, modifier = Modifier.weight(1f))
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SpectrumViewMode.entries.forEach { entry ->
+                            val selected = entry == selectedSpectrumMode
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .height(28.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable { onSpectrumViewModeChange(entry.id) }
+                                    .testTag("lab_gl_mode_${entry.name.lowercase()}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minWidth = 42.dp)
+                                        .height(22.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(if (selected) cs.primary else cs.surfaceContainerHigh)
+                                        .padding(horizontal = 9.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        entry.shortLabel,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 9.5.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                        ),
+                                        color = if (selected) cs.onPrimary else cs.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${playbackState.telemetry.bufferFrames}f · XR:${playbackState.telemetry.underrunCount}",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFont,
+                                fontSize = 9.5.sp
                             ),
-                            border = null,
-                            modifier = Modifier.testTag("lab_gl_mode_${entry.name.lowercase()}")
+                            color = if (playbackState.telemetry.underrunCount > 0) SignalCrimson else cs.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = formatSampleRate(nativeMixerRateHz).replace(" Hz", ""),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFont,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = cs.primary,
+                            maxLines = 1
                         )
                     }
                 }
-                DbMeterBar("L", playbackState.telemetry.peakLeftDb, playbackState.telemetry.rmsLeftDb)
-                DbMeterBar("R", playbackState.telemetry.peakRightDb, playbackState.telemetry.rmsRightDb)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("BUF: ${playbackState.telemetry.bufferFrames}f", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("XRUN: ${playbackState.telemetry.underrunCount}", style = MaterialTheme.typography.labelSmall, color = if (playbackState.telemetry.underrunCount > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-                    Text("MIXER: ${formatSampleRate(nativeMixerRateHz)}/${nativeFramesPerBuffer}f", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+
+        Spacer(Modifier.height(2.dp))
+
+        // 3. Crisp Underlined Tab Navigation Bar
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp)
+            ) {
+                LabSection.entries.forEach { sec ->
+                    val selected = activeSection == sec
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .clickable { activeSection = sec }
+                            .testTag("lab_tab_${sec.name.lowercase()}"),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Spacer(Modifier.height(2.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = sec.label,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                ),
+                                color = if (selected) cs.primary else cs.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(0.72f)
+                                .height(2.5.dp)
+                                .clip(RoundedCornerShape(topStart = 2.dp, topEnd = 2.dp))
+                                .background(if (selected) cs.primary else Color.Transparent)
+                        )
+                    }
                 }
             }
+            HorizontalDivider(color = hairline)
         }
 
-        // Pinned Section Chips
-        LazyRow(
-            state = chipRowState,
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(LabSection.entries) { sec ->
-                FilterChip(
-                    selected = activeSection == sec,
-                    onClick = { activeSection = sec },
-                    label = { Text(sec.label) },
-                    shape = RoundedCornerShape(50),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
-                    ),
-                    border = null,
-                    modifier = Modifier.testTag("lab_tab_${sec.name.lowercase()}")
-                )
-            }
-        }
-
-        // Internal Scroll Container for active section list with swipe tab switching
+        // 4. Section Body
         AnimatedContent(
             targetState = activeSection,
-            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(110)) },
             label = "lab_section_content",
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 1120.dp)
                 .weight(1f)
                 .then(labSwipeModifier)
         ) { currentSection ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = 4.dp, bottom = bottomContentPadding),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-
-        when (currentSection) {
-            LabSection.ENGINES -> {
-                item {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Audio Engine Backends", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "Live runtime status probed directly from device APIs & native loader.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(
-                                onClick = onShareDiagnostics,
-                                modifier = Modifier.testTag("lab_export_report_btn")
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = bottomContentPadding),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                when (currentSection) {
+                    LabSection.ENGINES -> {
+                        item {
+                            LabStudioCard(
+                                selected = settings.preferredEngine == AudioEngineId.AUTO,
+                                onClick = { onSelectEngine(AudioEngineId.AUTO) }
                             ) {
-                                Icon(
-                                    Icons.Rounded.Share,
-                                    contentDescription = "Export diagnostic report",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                            IconButton(
-                                onClick = onReprobeEngines,
-                                modifier = Modifier.testTag("lab_reprobe_engines_btn")
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Refresh,
-                                    contentDescription = "Re-probe audio engines",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                    }
-                }
-                item {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .clickable { onSelectEngine(AudioEngineId.AUTO) },
-                        shape = RoundedCornerShape(22.dp),
-                        color = if (settings.preferredEngine == AudioEngineId.AUTO) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                        tonalElevation = if (settings.preferredEngine == AudioEngineId.AUTO) 4.dp else 1.dp
-                    ) {
-                        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Automatic Intelligent Selection", style = MaterialTheme.typography.titleSmall)
-                                Text("Prioritizes Oboe / AAudio native when loaded, with auto-fallback to AudioTrack & MediaPlayer.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            if (settings.preferredEngine == AudioEngineId.AUTO) {
-                                Icon(Icons.Rounded.CheckCircle, contentDescription = "Selected", tint = MaterialTheme.colorScheme.primary)
-                            }
-                        }
-                    }
-                }
-                items(AudioRegistry.ENGINES, key = { it.id.name }) { eng ->
-                    val selected = settings.preferredEngine == eng.id
-                    val runtime = engineStatuses[eng.id]
-                    val runtimeStatus = runtime?.status ?: if (eng.id.isAvailable) EngineRuntimeStatus.AVAILABLE else EngineRuntimeStatus.NOT_INSTALLED
-                    val canSelect = runtime?.isAvailable ?: eng.id.isAvailable
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .clickable(enabled = canSelect) { onSelectEngine(eng.id) },
-                        shape = RoundedCornerShape(22.dp),
-                        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                        tonalElevation = if (selected) 4.dp else 1.dp
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(eng.id.displayName, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                                EngineRuntimeBadge(runtimeStatus)
-                            }
-                            Text(eng.apiBackend, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                            if (runtime != null) {
-                                Text(
-                                    runtime.detail,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (runtime.lastError != null) MaterialTheme.colorScheme.error else SignalCyan
-                                )
-                            }
-                            Text(eng.notes, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("Encodings: ${eng.supportedEncodings.joinToString(" · ")}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            val testResult = engineTestResults[eng.id]
-                            if (testResult != null) {
-                                Text(
-                                    testResult.summary,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (testResult.passed) SignalEmerald else MaterialTheme.colorScheme.error
-                                )
-                            }
-                            if (canSelect) {
-                                val isTesting = testingEngineId == eng.id
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
-                                    OutlinedButton(
-                                        enabled = testingEngineId == null,
-                                        onClick = { onRunEngineTest(eng.id) },
-                                        modifier = Modifier.testTag("lab_test_${eng.id.name.lowercase()}")
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
                                     ) {
-                                        if (isTesting) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(16.dp),
-                                                strokeWidth = 2.dp
-                                            )
-                                            Spacer(Modifier.width(8.dp))
-                                            Text("Testing…")
-                                        } else {
-                                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(Modifier.width(6.dp))
-                                            Text("Run Engine Test")
+                                        Text(
+                                            "Automatic Selection",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = cs.onSurface
+                                        )
+                                        Text(
+                                            "Prioritizes Oboe / AAudio native when available, with automatic AudioTrack & MediaPlayer fallback.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant
+                                        )
+                                    }
+                                    if (settings.preferredEngine == AudioEngineId.AUTO) {
+                                        Spacer(Modifier.width(8.dp))
+                                        Icon(Icons.Rounded.CheckCircle, contentDescription = "Selected", tint = cs.primary, modifier = Modifier.size(20.dp))
+                                    }
+                                }
+                            }
+                        }
+
+                        itemsIndexed(AudioRegistry.ENGINES, key = { _, e -> e.id.name }) { _, eng ->
+                            val selected = settings.preferredEngine == eng.id
+                            val runtime = engineStatuses[eng.id]
+                            val runtimeStatus = runtime?.status ?: if (eng.id.isAvailable) EngineRuntimeStatus.AVAILABLE else EngineRuntimeStatus.NOT_INSTALLED
+                            val canSelect = runtime?.isAvailable ?: eng.id.isAvailable
+                            LabStudioCard(
+                                selected = selected,
+                                enabled = canSelect,
+                                onClick = { onSelectEngine(eng.id) }
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            eng.id.displayName,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = cs.onSurface,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        EngineRuntimeBadge(runtimeStatus)
+                                    }
+                                    Text(
+                                        eng.apiBackend,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cs.primary
+                                    )
+                                    if (runtime != null) {
+                                        Text(
+                                            runtime.detail,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (runtime.lastError != null) SignalCrimson else cs.onSurfaceVariant
+                                        )
+                                    }
+                                    Text(eng.notes, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                                    Text(
+                                        "Encodings: ${eng.supportedEncodings.joinToString(" · ")}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cs.onSurfaceVariant
+                                    )
+                                    val testResult = engineTestResults[eng.id]
+                                    if (testResult != null) {
+                                        Text(
+                                            testResult.summary,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (testResult.passed) SignalEmerald else SignalCrimson
+                                        )
+                                    }
+                                    if (canSelect) {
+                                        val isTesting = testingEngineId == eng.id
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.End
+                                        ) {
+                                            FilledTonalButton(
+                                                enabled = testingEngineId == null,
+                                                onClick = { onRunEngineTest(eng.id) },
+                                                shape = RoundedCornerShape(12.dp),
+                                                colors = ButtonDefaults.filledTonalButtonColors(
+                                                    containerColor = if (selected) cs.primary else cs.surfaceContainerHigh,
+                                                    contentColor = if (selected) cs.onPrimary else cs.onSurface
+                                                ),
+                                                modifier = Modifier
+                                                    .height(48.dp)
+                                                    .testTag("lab_test_${eng.id.name.lowercase()}")
+                                            ) {
+                                                if (isTesting) {
+                                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                                    Spacer(Modifier.width(8.dp))
+                                                    Text("Testing…")
+                                                } else {
+                                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Text("Run Test", fontWeight = FontWeight.SemiBold)
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
-            }
 
-            LabSection.DECODERS -> {
-                item {
-                    Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                        Text("Audio Decoder Framework", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Independent decoder selection with automatic fallback when a decoder rejects a format.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                item {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .clickable { onSelectDecoder(AudioDecoderId.AUTO) },
-                        shape = RoundedCornerShape(22.dp),
-                        color = if (settings.preferredDecoder == AudioDecoderId.AUTO) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                        tonalElevation = if (settings.preferredDecoder == AudioDecoderId.AUTO) 4.dp else 1.dp
-                    ) {
-                        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Automatic Optimal Decoder", style = MaterialTheme.typography.titleSmall)
-                                Text("Routes FLAC→libFLAC, WAV/AIFF/CAF/W64→libsndfile, WV→WavPack, APE→Monkey's Audio, MOD/XM/S3M/IT→libopenmpt, with MediaCodec & FFmpeg fallback.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            if (settings.preferredDecoder == AudioDecoderId.AUTO) {
-                                Icon(Icons.Rounded.CheckCircle, contentDescription = "Selected", tint = MaterialTheme.colorScheme.primary)
-                            }
-                        }
-                    }
-                }
-                items(AudioRegistry.DECODERS, key = { it.id.name }) { dec ->
-                    val selected = settings.preferredDecoder == dec.id
-                    val runtimeAvailable = remember(dec.id) { AudioRegistry.isDecoderBundled(dec.id) }
-                    val displayStatus = remember(dec.id) { AudioRegistry.resolveDecoderRuntimeStatus(dec) }
-                    val liveVersion = remember(dec.id) { AudioRegistry.resolveDecoderVersion(dec) }
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .clickable(enabled = runtimeAvailable) { onSelectDecoder(dec.id) },
-                        shape = RoundedCornerShape(22.dp),
-                        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                        tonalElevation = if (selected) 4.dp else 1.dp
-                    ) {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                    LabSection.DECODERS -> {
+                        item {
+                            LabStudioCard(
+                                selected = settings.preferredDecoder == AudioDecoderId.AUTO,
+                                onClick = { onSelectDecoder(AudioDecoderId.AUTO) }
                             ) {
-                                Text(dec.id.displayName, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                                CompatibilityBadge(displayStatus)
-                            }
-                            Text("Version: $liveVersion · License: ${dec.license}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                            Text("Formats: ${dec.supportedFormats.joinToString(", ")}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text(dec.notes, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                }
-            }
-
-            LabSection.SIGNALS -> {
-                item {
-                    Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                        Text("Reference Test Signal Deck", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Real-time IEEE-float synthesized audio streams for verifying engines, EQ curves, crossfeed, resampling, and speaker/DAC balance.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                items(ReferenceSignals.ALL, key = { it.id }) { sig ->
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .clickable { onPlayTestSignal(sig) }
-                            .testTag("lab_signal_${sig.id}"),
-                        shape = RoundedCornerShape(22.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        tonalElevation = 1.dp
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(42.dp)
-                                    .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(10.dp)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Rounded.PlayArrow, contentDescription = "Play ${sig.title}", tint = MaterialTheme.colorScheme.primary)
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(sig.title, style = MaterialTheme.typography.titleSmall)
-                                Text(sig.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            FormatBadge("${sig.bitDepth}/${sig.sampleRateHz / 1000}k", accent = SignalCyan)
-                        }
-                    }
-                }
-            }
-
-            LabSection.OUTPUTS -> {
-                item {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("USB DAC & Hardware Outputs", style = MaterialTheme.typography.titleMedium)
-                        IconButton(onClick = onRefreshOutputs) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh devices", tint = MaterialTheme.colorScheme.primary)
-                        }
-                    }
-                }
-                if (usbDevices.isNotEmpty()) {
-                    items(usbDevices, key = { it.deviceId }) { usb ->
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp),
-                            shape = RoundedCornerShape(22.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            tonalElevation = 2.dp
-                        ) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.Usb, contentDescription = null, tint = SignalCyan, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("${usb.manufacturerName} · ${usb.productName}", style = MaterialTheme.typography.titleSmall)
-                                }
-                                Text(
-                                    "VID:PID ${usb.vendorId.toString(16).uppercase()}:${usb.productId.toString(16).uppercase()} · USB ${usb.usbVersion} · AudioClass=${usb.isAudioClass}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                if (!usb.hasPermission) {
-                                    Spacer(Modifier.height(4.dp))
-                                    Button(onClick = { onRequestUsbPermission(usb.deviceId) }) {
-                                        Text("Request USB Permission")
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Text("Automatic Optimal Decoder", style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
+                                        Text(
+                                            "Routes FLAC→libFLAC, WAV/AIFF/CAF/W64→libsndfile, WV→WavPack, APE→Monkey's Audio, MOD/XM/S3M/IT→libopenmpt, with MediaCodec & FFmpeg fallback.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant
+                                        )
                                     }
-                                } else {
-                                    FormatBadge("USB PERMISSION GRANTED", accent = SignalEmerald)
+                                    if (settings.preferredDecoder == AudioDecoderId.AUTO) {
+                                        Spacer(Modifier.width(8.dp))
+                                        Icon(Icons.Rounded.CheckCircle, contentDescription = "Selected", tint = cs.primary, modifier = Modifier.size(20.dp))
+                                    }
+                                }
+                            }
+                        }
+                        itemsIndexed(AudioRegistry.DECODERS, key = { _, d -> d.id.name }) { _, dec ->
+                            val selected = settings.preferredDecoder == dec.id
+                            val runtimeAvailable = remember(dec.id) { AudioRegistry.isDecoderBundled(dec.id) }
+                            val displayStatus = remember(dec.id) { AudioRegistry.resolveDecoderRuntimeStatus(dec) }
+                            val liveVersion = remember(dec.id) { AudioRegistry.resolveDecoderVersion(dec) }
+                            LabStudioCard(
+                                selected = selected,
+                                enabled = runtimeAvailable,
+                                onClick = { onSelectDecoder(dec.id) }
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            dec.id.displayName,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = cs.onSurface,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        CompatibilityBadge(displayStatus)
+                                    }
+                                    Text(
+                                        "v$liveVersion · ${dec.license}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cs.primary
+                                    )
+                                    Text(
+                                        "Formats: ${dec.supportedFormats.joinToString(", ")}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cs.onSurfaceVariant
+                                    )
+                                    Text(dec.notes, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                                 }
                             }
                         }
                     }
-                } else {
-                    item {
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp),
-                            shape = RoundedCornerShape(22.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            tonalElevation = 1.dp
-                        ) {
-                            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.Usb, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Spacer(Modifier.width(10.dp))
-                                Text("No external USB DAC detected. Plug in a USB Audio Class device to inspect capabilities.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+                    LabSection.SIGNALS -> {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = cs.surfaceContainerLow,
+                                border = BorderStroke(0.75.dp, hairline),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    ReferenceSignals.ALL.forEachIndexed { idx, sig ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { onPlayTestSignal(sig) }
+                                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                                                .testTag("lab_signal_${sig.id}"),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(40.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(cs.primary.copy(alpha = 0.12f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.GraphicEq,
+                                                    contentDescription = "Play ${sig.title}",
+                                                    tint = cs.primary,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    sig.title,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = cs.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    sig.subtitle,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = cs.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            FormatBadge(
+                                                "${sig.bitDepth}/${sig.sampleRateHz / 1000}k",
+                                                accent = cs.primary
+                                            )
+                                        }
+                                        if (idx < ReferenceSignals.ALL.lastIndex) {
+                                            HorizontalDivider(
+                                                modifier = Modifier.padding(start = 66.dp),
+                                                color = cs.outlineVariant.copy(alpha = 0.35f)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                }
 
-                items(outputDevices, key = { it.id }) { dev ->
-                    val selected = settings.preferredOutputDeviceId == dev.id
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .clickable { onSelectOutputDevice(dev.id) },
-                        shape = RoundedCornerShape(22.dp),
-                        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                        tonalElevation = if (selected) 4.dp else 1.dp
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    LabSection.OUTPUTS -> {
+                        item {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                    Icon(Icons.Rounded.Headphones, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(dev.productName, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "USB DAC & Output Devices",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = cs.onSurface
+                                )
+                                IconButton(onClick = onRefreshOutputs) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh devices", tint = cs.primary)
                                 }
-                                FormatBadge(dev.type.label.uppercase(), accent = SignalCyan)
                             }
-                            Text(
-                                "Rates: ${if (dev.sampleRates.isEmpty()) "System Managed" else dev.sampleRates.joinToString { "${it / 1000.0}k" }}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                "Encodings: ${dev.encodings.ifEmpty { listOf("PCM 16") }.joinToString(" · ")}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
                         }
-                    }
-                }
-            }
-
-            LabSection.FORMATS -> {
-                item {
-                    Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                        Text("Codec & Container Compatibility Matrix", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Honest capability registry distinguishing bundled decoders from unbundled NDK libraries.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                items(AudioRegistry.FORMATS, key = { it.formatName }) { fmt ->
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                        shape = RoundedCornerShape(22.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        tonalElevation = 1.dp
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                        if (usbDevices.isNotEmpty()) {
+                            items(usbDevices, key = { it.deviceId }) { usb ->
+                                LabStudioCard(selected = usb.hasPermission, enabled = false, onClick = {}) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Rounded.Usb, contentDescription = null, tint = cs.primary, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                "${usb.manufacturerName} · ${usb.productName}",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = cs.onSurface
+                                            )
+                                        }
+                                        Text(
+                                            "VID:PID ${usb.vendorId.toString(16).uppercase()}:${usb.productId.toString(16).uppercase()} · USB ${usb.usbVersion} · AudioClass=${usb.isAudioClass}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = cs.onSurfaceVariant
+                                        )
+                                        if (!usb.hasPermission) {
+                                            Spacer(Modifier.height(4.dp))
+                                            Button(
+                                                onClick = { onRequestUsbPermission(usb.deviceId) },
+                                                shape = RoundedCornerShape(12.dp)
+                                            ) {
+                                                Text("Request USB Permission", fontWeight = FontWeight.Bold)
+                                            }
+                                        } else {
+                                            FormatBadge("USB PERMISSION GRANTED", accent = SignalEmerald)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            item {
+                                LabStudioCard(selected = false, enabled = false, onClick = {}) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Rounded.Usb, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                                        Spacer(Modifier.width(12.dp))
+                                        Text(
+                                            "No external USB DAC detected. Connect a USB Audio Class device to inspect hardware capabilities.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        itemsIndexed(outputDevices, key = { _, d -> d.id }) { _, dev ->
+                            val selected = settings.preferredOutputDeviceId == dev.id
+                            LabStudioCard(
+                                selected = selected,
+                                onClick = { onSelectOutputDevice(dev.id) }
                             ) {
-                                Text(fmt.formatName, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                                CompatibilityBadge(fmt.status)
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                            Icon(Icons.Rounded.Headphones, contentDescription = null, tint = cs.primary, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(dev.productName, style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
+                                        }
+                                        FormatBadge(dev.type.label.uppercase(), accent = cs.primary)
+                                    }
+                                    Text(
+                                        "Rates: ${if (dev.sampleRates.isEmpty()) "System Managed" else dev.sampleRates.joinToString { "${it / 1000.0}k" }}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cs.onSurfaceVariant
+                                    )
+                                    Text(
+                                        "Encodings: ${dev.encodings.ifEmpty { listOf("PCM 16") }.joinToString(" · ")}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cs.onSurfaceVariant
+                                    )
+                                }
                             }
-                            Text(
-                                "${fmt.category} · ${fmt.containerType} · Decoder: ${fmt.decoder.shortName} · ${fmt.maxCapability}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Text(fmt.notes, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+
+                    LabSection.FORMATS -> {
+                        itemsIndexed(AudioRegistry.FORMATS, key = { _, f -> f.formatName }) { _, fmt ->
+                            LabStudioCard(selected = false, enabled = false, onClick = {}) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            fmt.formatName,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = cs.onSurface,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        CompatibilityBadge(fmt.status)
+                                    }
+                                    Text(
+                                        "${fmt.category} · ${fmt.containerType} · ${fmt.decoder.shortName} · ${fmt.maxCapability}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cs.primary
+                                    )
+                                    Text(fmt.notes, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
-        }
         }
     }
+}
+
+@Composable
+private fun LabStudioCard(
+    selected: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val cs = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(16.dp)
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .clickable(enabled = enabled, onClick = onClick),
+        shape = shape,
+        color = if (selected) cs.primary.copy(alpha = 0.08f) else cs.surfaceContainerLow,
+        border = BorderStroke(
+            width = if (selected) 1.dp else 0.75.dp,
+            color = if (selected) cs.primary.copy(alpha = 0.75f) else cs.outlineVariant.copy(alpha = 0.48f)
+        )
+    ) {
+        Box(modifier = Modifier.padding(14.dp)) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun LabMetricItem(
+    label: String,
+    value: String,
+    isWarning: Boolean = false
+) {
+    val cs = MaterialTheme.colorScheme
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 9.sp,
+                letterSpacing = 0.8.sp
+            ),
+            color = cs.onSurfaceVariant
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFont,
+                fontWeight = FontWeight.SemiBold
+            ),
+            color = if (isWarning) SignalCrimson else cs.onSurface,
+            maxLines = 1
+        )
     }
 }

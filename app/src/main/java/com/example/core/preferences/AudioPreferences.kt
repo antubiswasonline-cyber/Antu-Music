@@ -36,8 +36,8 @@ enum class AccentPalette(val label: String) {
 
 data class UserSettings(
     val darkTheme: Boolean = true,
-    val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val dynamicColor: Boolean = true,
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val dynamicColor: Boolean = false,
     val accentPalette: AccentPalette = AccentPalette.CRIMSON_RED,
     val bitPerfectMode: Boolean = false,
     val preferredEngine: AudioEngineId = AudioEngineId.AUTO,
@@ -57,7 +57,8 @@ data class UserSettings(
     val dsp: DspSettings = DspSettings(),
     val outputDspProfiles: Map<OutputRouteType, String> = emptyMap(),
     val autoSwitchOutputProfile: Boolean = true,
-    val gestureControlsEnabled: Boolean = true
+    val gestureControlsEnabled: Boolean = true,
+    val libraryGridView: Boolean = false
 )
 
 class AudioPreferences(private val context: Context) {
@@ -109,13 +110,14 @@ class AudioPreferences(private val context: Context) {
         val OUTPUT_DSP_PROFILES = stringPreferencesKey("output_dsp_profiles")
         val AUTO_SWITCH_OUTPUT_PROFILE = booleanPreferencesKey("auto_switch_output_profile")
         val GESTURE_CONTROLS = booleanPreferencesKey("gesture_controls_enabled")
+        val LIBRARY_GRID_VIEW = booleanPreferencesKey("library_grid_view")
     }
 
     val settingsFlow: Flow<UserSettings> = context.dataStore.data.map { p ->
         UserSettings(
             darkTheme = p[Keys.DARK_THEME] ?: true,
-            themeMode = enumOrDefault(p[Keys.THEME_MODE], ThemeMode.SYSTEM),
-            dynamicColor = p[Keys.DYNAMIC_COLOR] ?: true,
+            themeMode = enumOrDefault(p[Keys.THEME_MODE], ThemeMode.DARK),
+            dynamicColor = p[Keys.DYNAMIC_COLOR] ?: false,
             accentPalette = enumOrDefault(p[Keys.ACCENT_PALETTE], AccentPalette.CRIMSON_RED),
             bitPerfectMode = p[Keys.BIT_PERFECT] ?: false,
             preferredEngine = enumOrDefault(p[Keys.PREFERRED_ENGINE], AudioEngineId.AUTO),
@@ -158,7 +160,8 @@ class AudioPreferences(private val context: Context) {
             ),
             outputDspProfiles = parseOutputProfiles(p[Keys.OUTPUT_DSP_PROFILES]),
             autoSwitchOutputProfile = p[Keys.AUTO_SWITCH_OUTPUT_PROFILE] ?: true,
-            gestureControlsEnabled = p[Keys.GESTURE_CONTROLS] ?: true
+            gestureControlsEnabled = p[Keys.GESTURE_CONTROLS] ?: true,
+            libraryGridView = p[Keys.LIBRARY_GRID_VIEW] ?: false
         )
     }
 
@@ -222,6 +225,10 @@ class AudioPreferences(private val context: Context) {
 
     suspend fun updateGestureControls(enabled: Boolean) = context.dataStore.edit {
         it[Keys.GESTURE_CONTROLS] = enabled
+    }
+
+    suspend fun updateLibraryGridView(grid: Boolean) = context.dataStore.edit {
+        it[Keys.LIBRARY_GRID_VIEW] = grid
     }
 
     private fun parseOutputProfiles(raw: String?): Map<OutputRouteType, String> {

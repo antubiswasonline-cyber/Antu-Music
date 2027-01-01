@@ -415,6 +415,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.updateGestureControls(enabled)
     }
 
+    fun setLibraryGridView(grid: Boolean) = viewModelScope.launch {
+        prefs.updateLibraryGridView(grid)
+    }
+
     private fun autoApplyProfileForRoute(route: OutputRouteType) {
         val cur = settings.value
         if (!cur.autoSwitchOutputProfile || cur.bitPerfectMode) return

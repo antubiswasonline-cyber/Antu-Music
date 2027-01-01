@@ -101,29 +101,13 @@ fun OpenGlSpectrumView(
     }
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    val renderer = remember(supportsGlEs3) {
-        OpenGlSpectrumRenderer(
-            bandCount = 40,
-            historyRows = 96,
-            preferGlEs3 = supportsGlEs3,
-            onFpsMeasured = onFpsUpdated?.let { cb ->
-                { fps -> mainHandler.post { cb(fps) } }
-            }
-        )
-    }
-
-    // Push latest FFT, stereo telemetry, view mode & theme synchronously without coroutine lag
-    SideEffect {
-        renderer.setViewMode(mode)
-        renderer.setTheme(glTheme)
-        renderer.updateAudioFrame(spectrum, peakLeftDb, peakRightDb, rmsLeftDb, rmsRightDb)
-    }
-
     val viewHolder = remember {
         object {
             var view: GLSurfaceView? = null
             var isPaused: Boolean = true
+            var isDisposed: Boolean = false
             fun resumeIfNeeded() {
+                if (isDisposed) return
                 val v = view ?: return
                 if (isPaused) {
                     isPaused = false
@@ -140,7 +124,36 @@ fun OpenGlSpectrumView(
         }
     }
 
+    val renderer = remember(supportsGlEs3) {
+        OpenGlSpectrumRenderer(
+            bandCount = 40,
+            historyRows = 96,
+            preferGlEs3 = supportsGlEs3,
+            onFpsMeasured = onFpsUpdated?.let { cb ->
+                { fps ->
+                    if (!viewHolder.isDisposed) {
+                        mainHandler.post {
+                            if (!viewHolder.isDisposed) {
+                                cb(fps)
+                            }
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    // Push latest FFT, stereo telemetry, view mode & theme synchronously without coroutine lag
+    SideEffect {
+        if (!viewHolder.isDisposed) {
+            renderer.setViewMode(mode)
+            renderer.setTheme(glTheme)
+            renderer.updateAudioFrame(spectrum, peakLeftDb, peakRightDb, rmsLeftDb, rmsRightDb)
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
+        viewHolder.isDisposed = false
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> viewHolder.resumeIfNeeded()
@@ -153,6 +166,8 @@ fun OpenGlSpectrumView(
             viewHolder.resumeIfNeeded()
         }
         onDispose {
+            viewHolder.isDisposed = true
+            mainHandler.removeCallbacksAndMessages(null)
             lifecycleOwner.lifecycle.removeObserver(observer)
             viewHolder.pauseIfNeeded()
             viewHolder.view = null
@@ -164,7 +179,7 @@ fun OpenGlSpectrumView(
         factory = { ctx ->
             GLSurfaceView(ctx).apply {
                 setEGLContextClientVersion(if (supportsGlEs3) 3 else 2)
-                preserveEGLContextOnPause = true
+                preserveEGLContextOnPause = false
                 // Opaque RGB888 framebuffer prevents SurfaceFlinger alpha-hole artifacts on hardware GPUs
                 runCatching { setEGLConfigChooser(8, 8, 8, 0, 0, 0) }
                 setRenderer(renderer)
@@ -180,15 +195,26 @@ fun OpenGlSpectrumView(
                 }
                 viewHolder.view = this
                 viewHolder.isPaused = false
-                if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                if (viewHolder.isDisposed || !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                     viewHolder.pauseIfNeeded()
                 }
             }
         },
         update = { view ->
-            viewHolder.view = view
-            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                viewHolder.resumeIfNeeded()
+            if (!viewHolder.isDisposed) {
+                viewHolder.view = view
+                if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    viewHolder.resumeIfNeeded()
+                }
+            }
+        },
+        onRelease = { view ->
+            viewHolder.isDisposed = true
+            mainHandler.removeCallbacksAndMessages(null)
+            viewHolder.pauseIfNeeded()
+            runCatching { view.onPause() }
+            if (viewHolder.view === view) {
+                viewHolder.view = null
             }
         }
     )

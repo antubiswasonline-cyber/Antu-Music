@@ -1,8 +1,10 @@
 package com.example
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.NotificationManager
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -17,27 +19,25 @@ import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.calculateEndPadding
-import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -49,7 +49,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Equalizer
@@ -62,18 +61,15 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -87,12 +83,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -118,7 +114,9 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
 
+    @SuppressLint("SourceLockedOrientationActivity")
     override fun onCreate(savedInstanceState: Bundle?) {
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         handleIncomingAudioIntent(intent)
@@ -196,7 +194,6 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
         }
     }
 
-    // SAF Pickers (Zero storage permission required)
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         uri?.let { viewModel.importFolderUri(it) }
     }
@@ -204,7 +201,6 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
         uri?.let { viewModel.importFileUri(it, playImmediately = true) }
     }
 
-    // Audio library permission (strictly audio-only, Play policy compliant)
     val audioPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Manifest.permission.READ_MEDIA_AUDIO
     } else {
@@ -215,7 +211,6 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
         else folderPicker.launch(null)
     }
 
-    // Optional notification permission for system media controls on API 33+
     val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted && viewModel.playbackState.value.currentTrack != null) {
             AntuPlaybackService.startOrUpdate(context, allowStartFromBackground = true)
@@ -272,39 +267,23 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
         if (granted) viewModel.scanDeviceMediaStore() else audioPermLauncher.launch(audioPermission)
     }
 
-    // Pressing system 3-button Back or gesture Back on secondary tabs returns to Home before exiting
     BackHandler(enabled = !showNowPlaying && !showAudioInfo && selectedTab != AppTab.HOME) {
         viewModel.selectTab(AppTab.HOME)
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val isExpanded = maxWidth >= 600.dp
+    val hasTrack = playbackState.currentTrack != null
+    val navBarInsets = WindowInsets.navigationBars.asPaddingValues()
+    val mandatoryInsets = WindowInsets.mandatorySystemGestures.asPaddingValues()
+    val systemBottomDp = maxOf(
+        navBarInsets.calculateBottomPadding(),
+        mandatoryInsets.calculateBottomPadding()
+    )
+    val navHeight = 68.dp
+    val miniPlayerHeight = if (hasTrack) 78.dp else 0.dp
+    val bottomListPadding = navHeight + miniPlayerHeight + systemBottomDp + 24.dp
+    val snackbarBottomPadding = navHeight + miniPlayerHeight + systemBottomDp + 14.dp
 
-        val hasTrack = playbackState.currentTrack != null
-        val navBarInsets = WindowInsets.navigationBars.asPaddingValues()
-        val mandatoryInsets = WindowInsets.mandatorySystemGestures.asPaddingValues()
-        val layoutDirection = LocalLayoutDirection.current
-        // Adapt dynamically to both classic 3-button navigation (~48dp) and gesture pill (~16-24dp)
-        val systemBottomDp = maxOf(
-            navBarInsets.calculateBottomPadding(),
-            mandatoryInsets.calculateBottomPadding()
-        )
-        val systemStartDp = mandatoryInsets.calculateStartPadding(layoutDirection)
-        val systemEndDp = mandatoryInsets.calculateEndPadding(layoutDirection)
-        val dockHorizontalPad = maxOf(16.dp, minOf(maxOf(systemStartDp, systemEndDp), 28.dp))
-        val dockZoneHeight = if (isExpanded) 0.dp else 76.dp
-        val miniPlayerZoneHeight = if (hasTrack) 78.dp else 0.dp
-
-        val bottomListPadding = when {
-            isExpanded && hasTrack -> miniPlayerZoneHeight + systemBottomDp + 24.dp
-            isExpanded -> systemBottomDp + 24.dp
-            else -> dockZoneHeight + miniPlayerZoneHeight + systemBottomDp + 20.dp
-        }
-        val snackbarBottomPadding = when {
-            isExpanded -> if (hasTrack) miniPlayerZoneHeight + systemBottomDp + 12.dp else systemBottomDp + 16.dp
-            else -> dockZoneHeight + miniPlayerZoneHeight + systemBottomDp + 10.dp
-        }
-
+    Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
             containerColor = MaterialTheme.colorScheme.background,
@@ -315,41 +294,16 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                 )
             }
         ) { innerPadding ->
-            Row(
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                if (isExpanded && !showNowPlaying) {
-                    NavigationRail(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                        windowInsets = WindowInsets.navigationBars.only(
-                            WindowInsetsSides.Start + WindowInsetsSides.Vertical
-                        )
-                    ) {
-                        AppTab.entries.forEach { tab ->
-                            val selected = selectedTab == tab
-                            NavigationRailItem(
-                                selected = selected,
-                                onClick = { viewModel.selectTab(tab) },
-                                icon = { Icon(tabIcon(tab, selected), contentDescription = tab.label) },
-                                label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) },
-                                modifier = Modifier.testTag("nav_${tab.name.lowercase()}")
-                            )
-                        }
-                    }
-                    VerticalDivider(
-                        thickness = 1.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                    )
-                }
-
-                Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-                    AnimatedContent(
-                        targetState = selectedTab,
-                        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(110)) },
-                        label = "root_tab_transition"
-                    ) { activeTab ->
+                AnimatedContent(
+                    targetState = selectedTab,
+                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(100)) },
+                    label = "root_tab_transition"
+                ) { activeTab ->
                     when (activeTab) {
                         AppTab.HOME -> HomeScreen(
                             settings = settings,
@@ -398,6 +352,8 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                             onDeletePlaylist = viewModel::deletePlaylist,
                             observePlaylistTracks = viewModel::observePlaylistTracks,
                             gestureControlsEnabled = settings.gestureControlsEnabled,
+                            isGridView = settings.libraryGridView,
+                            onToggleGridView = { viewModel.setLibraryGridView(!settings.libraryGridView) },
                             bottomContentPadding = bottomListPadding
                         )
                         AppTab.AUDIO_LAB -> {
@@ -465,69 +421,54 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
                             bottomContentPadding = bottomListPadding
                         )
                     }
-                    }
+                }
 
-                    if (!showNowPlaying) {
-                        val bg = MaterialTheme.colorScheme.background
-                        Column(
+                // Studio Bottom Chrome: Floating MiniPlayer + Clean Frosted Navigation Bar
+                if (!showNowPlaying) {
+                    val cs = MaterialTheme.colorScheme
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                    ) {
+                        Box(
                             modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            // Short feathered transition so scrolled text clears cleanly before dock/nav bar
+                                .fillMaxWidth()
+                                .height(22.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(cs.background.copy(alpha = 0f), cs.background.copy(alpha = 0.94f))
+                                    )
+                                )
+                        )
+                        if (hasTrack) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(if (hasTrack) 18.dp else 14.dp)
-                                    .background(
-                                        Brush.verticalGradient(
-                                            colors = listOf(bg.copy(alpha = 0f), bg)
-                                        )
-                                    )
-                            )
-                            // Solid opaque backing across mini-player, floating dock, and system nav zone
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(bg)
-                                    .then(
-                                        if (isExpanded) Modifier.navigationBarsPadding() else Modifier
-                                    ),
-                                horizontalAlignment = Alignment.CenterHorizontally
+                                    .background(cs.background.copy(alpha = 0.94f))
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
                             ) {
-                                if (hasTrack) {
-                                    MiniPlayer(
-                                        state = playbackState,
-                                        onOpenNowPlaying = viewModel::openNowPlaying,
-                                        onTogglePlayPause = viewModel.playback::togglePlayPause,
-                                        onNext = viewModel.playback::skipNext,
-                                        onPrevious = viewModel.playback::skipPrevious,
-                                        gestureControlsEnabled = settings.gestureControlsEnabled,
-                                        modifier = Modifier
-                                            .padding(
-                                                horizontal = dockHorizontalPad,
-                                                vertical = if (isExpanded) 12.dp else 8.dp
-                                            )
-                                            .widthIn(max = 560.dp)
-                                    )
-                                }
-                                if (!isExpanded) {
-                                    FloatingPillNavigationDock(
-                                        selectedTab = selectedTab,
-                                        onSelectTab = viewModel::selectTab,
-                                        horizontalPadding = dockHorizontalPad,
-                                        gestureControlsEnabled = settings.gestureControlsEnabled
-                                    )
-                                }
+                                MiniPlayer(
+                                    state = playbackState,
+                                    onOpenNowPlaying = viewModel::openNowPlaying,
+                                    onTogglePlayPause = viewModel.playback::togglePlayPause,
+                                    onNext = viewModel.playback::skipNext,
+                                    onPrevious = viewModel.playback::skipPrevious,
+                                    gestureControlsEnabled = settings.gestureControlsEnabled
+                                )
                             }
                         }
+                        StudioBottomNavBar(
+                            selectedTab = selectedTab,
+                            onSelectTab = viewModel::selectTab,
+                            gestureControlsEnabled = settings.gestureControlsEnabled
+                        )
                     }
                 }
             }
         }
 
-        // Full-Screen Now Playing overlay (spectrum/waveform only collected when a live visualizer mode is active)
+        // Full-Screen Now Playing overlay
         AnimatedVisibility(
             visible = showNowPlaying && playbackState.currentTrack != null,
             enter = slideInVertically { it } + fadeIn(),
@@ -590,138 +531,142 @@ private fun AntuAudioRoot(viewModel: MainViewModel) {
     }
 }
 
+/**
+ * Standard-setting full-width Studio Bottom Navigation Bar:
+ * - Translucent surfaceContainerLow with crisp 0.75.dp top hairline border
+ * - Smooth spring-animated active pill indicator across 5 balanced tabs
+ */
 @Composable
-private fun FloatingPillNavigationDock(
+private fun StudioBottomNavBar(
     selectedTab: AppTab,
     onSelectTab: (AppTab) -> Unit,
-    horizontalPadding: androidx.compose.ui.unit.Dp = 16.dp,
-    gestureControlsEnabled: Boolean = true,
-    modifier: Modifier = Modifier
+    gestureControlsEnabled: Boolean = true
 ) {
+    val cs = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val swipeThresholdPx = remember(density) { with(density) { 54.dp.toPx() } }
 
-    Box(
-        modifier = modifier
+    Column(
+        modifier = Modifier
             .fillMaxWidth()
+            .background(cs.surfaceContainerLow.copy(alpha = 0.97f))
             .navigationBarsPadding()
-            .padding(start = horizontalPadding, end = horizontalPadding, bottom = 10.dp),
-        contentAlignment = Alignment.Center
+            .then(
+                if (gestureControlsEnabled) {
+                    Modifier.pointerInput(selectedTab, swipeThresholdPx) {
+                        var totalX = 0f
+                        val allTabs = AppTab.entries
+                        detectHorizontalDragGestures(
+                            onDragStart = { totalX = 0f },
+                            onDragCancel = { totalX = 0f },
+                            onDragEnd = {
+                                val cur = allTabs.indexOf(selectedTab)
+                                when {
+                                    totalX <= -swipeThresholdPx && cur < allTabs.lastIndex -> {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onSelectTab(allTabs[cur + 1])
+                                    }
+                                    totalX >= swipeThresholdPx && cur > 0 -> {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onSelectTab(allTabs[cur - 1])
+                                    }
+                                }
+                                totalX = 0f
+                            },
+                            onHorizontalDrag = { change, dragAmount ->
+                                totalX += dragAmount
+                                if (kotlin.math.abs(totalX) > 10f) change.consume()
+                            }
+                        )
+                    }
+                } else Modifier
+            )
     ) {
-        Surface(
+        HorizontalDivider(
+            thickness = 0.75.dp,
+            color = cs.outlineVariant.copy(alpha = 0.55f)
+        )
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 520.dp)
-                .then(
-                    if (gestureControlsEnabled) {
-                        Modifier.pointerInput(selectedTab, swipeThresholdPx) {
-                            var totalX = 0f
-                            detectHorizontalDragGestures(
-                                onDragStart = { totalX = 0f },
-                                onDragCancel = { totalX = 0f },
-                                onDragEnd = {
-                                    val entries = AppTab.entries
-                                    val cur = entries.indexOf(selectedTab)
-                                    when {
-                                        totalX <= -swipeThresholdPx && cur < entries.lastIndex -> {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            onSelectTab(entries[cur + 1])
-                                        }
-                                        totalX >= swipeThresholdPx && cur > 0 -> {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            onSelectTab(entries[cur - 1])
-                                        }
-                                    }
-                                    totalX = 0f
-                                },
-                                onHorizontalDrag = { change, dragAmount ->
-                                    totalX += dragAmount
-                                    if (kotlin.math.abs(totalX) > 10f) change.consume()
-                                }
-                            )
-                        }
-                    } else {
-                        Modifier
-                    }
-                ),
-            shape = RoundedCornerShape(34.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-            tonalElevation = 8.dp,
-            shadowElevation = 12.dp
+                .height(66.dp)
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceEvenly
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(66.dp)
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                AppTab.entries.forEach { tab ->
-                    val selected = selectedTab == tab
-                    val indicatorColor by animateColorAsState(
-                        targetValue = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-                        animationSpec = tween(durationMillis = 220),
-                        label = "dock_nav_indicator_${tab.name}"
-                    )
-                    val iconTint by animateColorAsState(
-                        targetValue = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                        animationSpec = tween(durationMillis = 200),
-                        label = "dock_nav_icon_${tab.name}"
-                    )
-                    val labelColor by animateColorAsState(
-                        targetValue = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                        animationSpec = tween(durationMillis = 200),
-                        label = "dock_nav_label_${tab.name}"
-                    )
+            AppTab.entries.forEach { tab ->
+                val selected = selectedTab == tab
+                val pillWidth by animateDpAsState(
+                    targetValue = if (selected) 56.dp else 0.dp,
+                    animationSpec = spring(dampingRatio = 0.78f, stiffness = 460f),
+                    label = "nav_pill_w_${tab.name}"
+                )
+                val pillBg by animateColorAsState(
+                    targetValue = if (selected) cs.primaryContainer else Color.Transparent,
+                    animationSpec = tween(180),
+                    label = "nav_pill_bg_${tab.name}"
+                )
+                val tint by animateColorAsState(
+                    targetValue = if (selected) cs.primary else cs.onSurfaceVariant,
+                    animationSpec = tween(160),
+                    label = "nav_tint_${tab.name}"
+                )
+                val interactionSource = remember { MutableInteractionSource() }
 
-                    Column(
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(60.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = null,
+                            onClick = { onSelectTab(tab) }
+                        )
+                        .testTag("nav_${tab.name.lowercase()}"),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Box(
                         modifier = Modifier
-                            .weight(1f)
-                            .height(56.dp)
-                            .clip(RoundedCornerShape(24.dp))
-                            .clickable { onSelectTab(tab) }
-                            .testTag("nav_${tab.name.lowercase()}"),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
+                            .width(56.dp)
+                            .height(30.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         Box(
                             modifier = Modifier
-                                .width(48.dp)
+                                .width(pillWidth)
                                 .height(30.dp)
                                 .clip(RoundedCornerShape(50))
-                                .background(indicatorColor),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = tabIcon(tab, selected),
-                                contentDescription = tab.label,
-                                tint = iconTint,
-                                modifier = Modifier.size(21.dp)
-                            )
-                        }
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = tab.label,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 10.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                letterSpacing = 0.sp
-                            ),
-                            color = labelColor,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
+                                .background(pillBg)
+                        )
+                        Icon(
+                            imageVector = tabIcon(tab, selected),
+                            contentDescription = tab.label,
+                            tint = if (selected) cs.onPrimaryContainer else tint,
+                            modifier = Modifier.size(21.dp)
                         )
                     }
+                    Text(
+                        text = tab.label,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            letterSpacing = 0.2.sp
+                        ),
+                        color = tint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 3.dp)
+                    )
                 }
             }
         }
     }
 }
 
-private fun tabIcon(tab: AppTab, selected: Boolean) = when (tab) {
+private fun tabIcon(tab: AppTab, selected: Boolean): ImageVector = when (tab) {
     AppTab.HOME -> if (selected) Icons.Rounded.Home else Icons.Outlined.Home
     AppTab.LIBRARY -> if (selected) Icons.Rounded.LibraryMusic else Icons.Outlined.LibraryMusic
     AppTab.AUDIO_LAB -> if (selected) Icons.Rounded.Science else Icons.Outlined.Science

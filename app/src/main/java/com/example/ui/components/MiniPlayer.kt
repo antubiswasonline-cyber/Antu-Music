@@ -1,12 +1,13 @@
 package com.example.ui.components
 
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Pause
@@ -51,8 +53,11 @@ import com.example.core.model.PlaybackState
 import kotlin.math.abs
 
 /**
- * Floating rounded Material 3 Mini Player pill with square rounded artwork,
- * Play/Pause & Next controls, bottom hairline progress bar, and full swipe gestures.
+ * Flagship docked MiniPlayer (Tidal / Apple Music / Poweramp standard):
+ * - Razor-thin 2.5.dp glowing progress rail along the TOP edge
+ * - Crisp rounded album artwork on the LEFT
+ * - Clean Title + Artist + monospace quality tag in the CENTER
+ * - Circular primary Play/Pause + Skip Next anchored on the RIGHT
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -85,18 +90,14 @@ fun MiniPlayer(
         animationSpec = spring(dampingRatio = 0.75f, stiffness = 460f),
         label = "mini_drag_y"
     )
-    val playCorner by animateDpAsState(
-        targetValue = if (state.isPlaying) 14.dp else 24.dp,
-        animationSpec = spring(dampingRatio = 0.75f, stiffness = 420f),
-        label = "mini_play_morph"
-    )
 
     val rawProgress = if (state.durationMs > 0L) {
         (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
     val progress by animateFloatAsState(targetValue = rawProgress, label = "mini_progress")
     val cs = MaterialTheme.colorScheme
-    val cardShape = RoundedCornerShape(28.dp)
+    val hasError = state.lastError != null
+    val cardShape = RoundedCornerShape(18.dp)
 
     Surface(
         modifier = modifier
@@ -115,15 +116,10 @@ fun MiniPlayer(
                         var lockedHorizontal: Boolean? = null
                         detectDragGestures(
                             onDragStart = {
-                                totalX = 0f
-                                totalY = 0f
-                                lockedHorizontal = null
-                                isDragging = true
+                                totalX = 0f; totalY = 0f; lockedHorizontal = null; isDragging = true
                             },
                             onDragCancel = {
-                                isDragging = false
-                                dragX = 0f
-                                dragY = 0f
+                                isDragging = false; dragX = 0f; dragY = 0f
                             },
                             onDragEnd = {
                                 if (lockedHorizontal == true) {
@@ -141,9 +137,7 @@ fun MiniPlayer(
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onOpenNowPlaying()
                                 }
-                                isDragging = false
-                                dragX = 0f
-                                dragY = 0f
+                                isDragging = false; dragX = 0f; dragY = 0f
                             },
                             onDrag = { change, dragAmount ->
                                 totalX += dragAmount.x
@@ -161,9 +155,7 @@ fun MiniPlayer(
                             }
                         )
                     }
-                } else {
-                    Modifier
-                }
+                } else Modifier
             )
             .combinedClickable(
                 onClick = onOpenNowPlaying,
@@ -176,37 +168,54 @@ fun MiniPlayer(
             ),
         shape = cardShape,
         color = cs.surfaceContainerHigh,
-        tonalElevation = 6.dp,
-        shadowElevation = 10.dp
+        border = BorderStroke(0.75.dp, if (hasError) cs.error.copy(alpha = 0.55f) else cs.outlineVariant.copy(alpha = 0.55f)),
+        shadowElevation = 6.dp
     ) {
-        Column {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Top hairline progress rail
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.5.dp)
+                    .background(cs.onSurface.copy(alpha = 0.08f))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(progress)
+                        .height(2.5.dp)
+                        .background(if (hasError) cs.error else cs.primary)
+                )
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 7.dp),
+                    .padding(start = 10.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 AlbumArtImage(
                     artworkPath = track.artworkPath,
                     contentDescription = "Now playing album art",
                     size = 46.dp,
-                    cornerRadius = 14.dp
+                    cornerRadius = 11.dp
                 )
                 Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     Text(
                         text = track.title,
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = cs.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    val hasError = state.lastError != null
                     Text(
                         text = when {
                             hasError -> state.lastError ?: "Playback error"
                             state.isPreparing -> "Preparing · ${track.formatShort}…"
-                            else -> "${track.artist} · ${track.formatShort}"
+                            else -> "${track.artist} · ${track.formatShort.uppercase()}"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (hasError) cs.error else cs.onSurfaceVariant,
@@ -214,12 +223,13 @@ fun MiniPlayer(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                Spacer(Modifier.width(4.dp))
                 FilledIconButton(
                     onClick = onTogglePlayPause,
-                    shape = RoundedCornerShape(playCorner),
+                    shape = CircleShape,
                     colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = if (state.lastError != null) cs.errorContainer else cs.primaryContainer,
-                        contentColor = if (state.lastError != null) cs.onErrorContainer else cs.onPrimaryContainer
+                        containerColor = if (hasError) cs.errorContainer else cs.primary,
+                        contentColor = if (hasError) cs.onErrorContainer else cs.onPrimary
                     ),
                     modifier = Modifier.testTag("mini_player_play_pause")
                 ) {
@@ -227,7 +237,7 @@ fun MiniPlayer(
                         CircularProgressIndicator(
                             modifier = Modifier.size(18.dp),
                             strokeWidth = 2.dp,
-                            color = cs.onPrimaryContainer
+                            color = cs.onPrimary
                         )
                     } else {
                         Icon(
@@ -245,22 +255,9 @@ fun MiniPlayer(
                         imageVector = Icons.Rounded.SkipNext,
                         contentDescription = "Next track",
                         tint = cs.onSurface,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier.size(23.dp)
                     )
                 }
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.5.dp)
-                    .background(cs.onSurface.copy(alpha = 0.08f))
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(progress)
-                        .height(2.5.dp)
-                        .background(cs.primary)
-                )
             }
         }
     }

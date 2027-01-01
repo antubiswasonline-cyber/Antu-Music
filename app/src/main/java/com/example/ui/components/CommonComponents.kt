@@ -1003,6 +1003,7 @@ fun LiveRadialVisualizerCanvas(
         val maxRadius = minDim * 0.46f
 
         val (smoothed, peaks) = ballistics.update(spectrum)
+        if (smoothed.isEmpty()) return@Canvas
         // Bass energy from lowest frequency bands drives subtle breathing pulse
         var bassSum = 0f
         val bassCount = smoothed.size.coerceAtMost(4).coerceAtLeast(1)
